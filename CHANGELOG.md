@@ -266,6 +266,17 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
 - **agy: modelo predeterminado coherente y avisos de velocidad.** La interfaz decía «Predeterminado (gemini-3.8-flash-low)» pero el servidor usaba flash-medium; ahora es el
   mismo (flash-medium) y la lista pone primero los rápidos. Medido con el agy real (3 turnos): gemini-3.8-flash-low/medium, gemini-4-hydrogen-low, claude-sonnet-5-5-low y
   gpt-oss-120b-medium tardan 2-5 s por turno; gemini-4-hydrogen-xhigh 7-20 s; las familias argon y carbon 6-21 s. Elegir uno lento muestra un aviso.
+- **Catálogo completo de herramientas propias de agy con doble confirmación y blindaje determinista** (FE-016, requisito RQ-009): extiende
+  FE-015 al resto de herramientas de `agy` en modo `-p` (11 grupos por riesgo `medio`, `alto` y `critico`: lectura y escritura de archivos,
+  comandos, subagentes `research`/`self`, `swarm`, mensajes entre conversaciones, `schedule`, `run_workflow` y servidores MCP del usuario;
+  `ask_question` y el navegador quedan fuera en `-p`). Los grupos críticos exigen **doble confirmación** (en ajustes y al iniciar la misión,
+  exigida por el servidor con 400 si falta y registrada en `agy.tools_enabled` con actor, rol y marcas temporales de ambas fases). `praxeon/agy_hook.py`
+  confina todas las rutas al workspace resolviendo enlaces simbólicos y `..` (cargado por `--add-dir` sin ensuciar el workspace), bloquea rutas
+  protegidas (`PROTECTED_SEGMENT` + `.agents`/`.praxeon`), pasa comandos por `shell_syntax` y `CommandClassifier` rechazando riesgo `HIGH`/`CRITICAL`,
+  rechaza argumentos/tipos desconocidos, restringe `send_message` a la sesión salvo activación explícita, aplica topes por turno y por misión,
+  redacta secretos en `agy.tool_used` y marca con «sin comprobación de rutas/destinos» lo no verificable estáticamente (`UNBLINDED_LIMITS`).
+  Muestra el chip «agy con herramientas propias activadas» durante la misión, corta de inmediato el árbol de procesos de `agy` al pulsar *Detener*
+  (`AgyCLILLM.abort()`) y corrige en `AgentSession.startMission` el reinicio de `maxSeq` y `finalAnswer` al encadenar misiones en un mismo panel.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

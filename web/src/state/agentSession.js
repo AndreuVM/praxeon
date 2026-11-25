@@ -157,10 +157,21 @@ export class AgentSession {
   async startMission({
     goal, execution_mode, autonomous = false, allow_unattended_execution = false, full_access_confirmed = false, llm_provider, llm_model,
     decision_model, supervisor, max_steps, llm_failure_policy, api_key, base_url, workspace_root, chat_history, workflow_id, attachments,
-    agy_tools, agy_tools_ack,
+    agy_tools, agy_tools_ack, agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
   }) {
     const { api, chats } = this.deps;
-    this.batch(() => { this.setIsRunning(true); this.setIsPaused(false); });
+    this.batch(() => {
+      this.setIsRunning(true);
+      this.setIsPaused(false);
+      this.set('maxSeq', 0);
+      this.setSession((prev) => ({
+        ...prev,
+        status: 'Starting',
+        finalAnswer: null,
+        generatedImages: [],
+        agyToolsEnabled: Array.isArray(agy_tools) && agy_tools.length > 0 ? { groups: agy_tools, titles: agy_tools } : null,
+      }));
+    });
     const timeStr = now();
     // La cascada se configura en Proveedores: se envía con la misión para que cada una lleve la suya
     if (!decision_model && supervisor === 'cascade') decision_model = this.deps.buildCascade();
@@ -170,6 +181,7 @@ export class AgentSession {
         goal, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, decision_model,
         api_key, base_url, supervisor: decision_model?.provider || supervisor, max_steps, llm_failure_policy, step_delay_ms: 1000,
         workspace_root, chat_history, workflow_id, attachments, agy_tools, agy_tools_ack,
+        agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
       });
       if (!res?.data) return;
 
@@ -210,11 +222,13 @@ export class AgentSession {
           },
           finalAnswer: null,
           generatedImages: [],
+          agyToolsEnabled: Array.isArray(agy_tools) && agy_tools.length > 0 ? { groups: agy_tools, titles: agy_tools } : null,
         });
         this.deps.setSessionsList((list) => [res.data, ...list.filter((s) => s.session_id !== sid)]);
         this.setNodes([{ ...START_NODE }]);
         this.setSelectedNodeId('start');
         this.setDecisionsMap({});
+        this.set('maxSeq', 0);
         this.setEvents([]);
         this.setLogs([
           { time: timeStr, level: 'INFO', message: `Iniciando la sesión interactiva #${sid} con el modelo (${llm_provider.toUpperCase()}) y el supervisor (${supervisor.toUpperCase()})` },
@@ -261,8 +275,15 @@ export class AgentSession {
     }
   }
 
-  stop() {
+  async stop() {
+    const sid = this.state.session.sessionId;
     this.batch(() => { this.setIsRunning(false); this.setIsPaused(false); this.log('WARN', 'Misión detenida.'); });
+    if (!sid || sid === 'ready') return;
+    try {
+      await this.deps.api.stopMission?.(sid);
+    } catch (e) {
+      console.warn('Error stopping mission:', e);
+    }
   }
 
   /** Sesión nueva y vacía (grafo y chat en blanco, sin memoria previa). */
@@ -273,6 +294,7 @@ export class AgentSession {
     this.batch(() => {
       this.setIsRunning(false);
       this.setIsPaused(false);
+      this.set('maxSeq', 0);
       this.setSession({
         sessionId: newSid,
         status: 'Ready',
@@ -309,6 +331,7 @@ export class AgentSession {
     this.batch(() => {
       this.setIsRunning(false);
       this.setIsPaused(false);
+      this.set('maxSeq', 0);
       // El chat de la sesión elegida: la copia guardada, o vacío hasta reconstruirlo desde el backend
       this.sid = sid;
       this.setChatMessages(cachedChat || []);

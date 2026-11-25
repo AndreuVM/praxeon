@@ -19,6 +19,7 @@ function makeEnv(overrides = {}) {
     runMission: vi.fn(async (cfg) => ({ data: { session_id: 'run-1', execution_mode: cfg.execution_mode } })),
     pauseMission: vi.fn(async () => ({})),
     resumeMission: vi.fn(async () => ({})),
+    stopMission: vi.fn(async () => ({})),
     confirmDecision: vi.fn(async () => ({})),
     rejectDecision: vi.fn(async () => ({})),
     executeDecision: vi.fn(async () => ({ data: { success: true, execution_time_ms: 5, output: 'hecho' } })),
@@ -358,9 +359,48 @@ describe('acciones', () => {
     await store.resume();
     expect(store.getState().isPaused).toBe(false);
     store.setIsPaused(true);
-    store.stop();
+    await store.stop();
+    expect(env.api.stopMission).toHaveBeenCalledWith('a');
     expect(store.getState()).toMatchObject({ isRunning: false, isPaused: false });
     expect(store.getState().logs.map((l) => l.message)).toEqual(expect.arrayContaining(['Misión pausada por el operador.', 'Misión reanudada por el operador.', 'Misión detenida.']));
+  });
+
+  it('startMission reenvía los campos de doble confirmación y auditoría de agy (FE-016)', async () => {
+    const env = makeEnv();
+    const store = new AgentSession(env.deps);
+    await store.startMission({
+      goal: 'edita a.txt', llm_provider: 'agy', supervisor: 'laya',
+      agy_tools: ['file_write'], agy_tools_ack: ['file_write'],
+      agy_tools_critical_confirmed: true,
+      agy_tools_config_confirmed_at: '2026-11-17T18:00:00Z',
+      agy_tools_launch_confirmed_at: '2026-11-17T18:00:04Z',
+    });
+    expect(env.api.runMission).toHaveBeenCalledWith(expect.objectContaining({
+      agy_tools: ['file_write'],
+      agy_tools_ack: ['file_write'],
+      agy_tools_critical_confirmed: true,
+      agy_tools_config_confirmed_at: '2026-11-17T18:00:00Z',
+      agy_tools_launch_confirmed_at: '2026-11-17T18:00:04Z',
+    }));
+    expect(store.getState().session.agyToolsEnabled).toEqual({ groups: ['file_write'], titles: ['file_write'] });
+  });
+
+  it('startMission limpia finalAnswer y reinicia maxSeq al encadenar una segunda misión en el mismo panel', async () => {
+    let duringCall = null;
+    const env = makeEnv({
+      api: {
+        runMission: vi.fn(async (cfg) => {
+          duringCall = { ...store.getState().session, maxSeq: store.getState().maxSeq };
+          return { data: { session_id: 'run-2', execution_mode: cfg.execution_mode } };
+        }),
+      },
+    });
+    const store = new AgentSession(env.deps);
+    store.set('maxSeq', 14);
+    store.setSession((prev) => ({ ...prev, sessionId: 'run-1', status: 'Completed', finalAnswer: 'respuesta previa' }));
+    await store.startMission({ goal: 'segunda', llm_provider: 'agy', supervisor: 'laya', agy_tools: ['commands'], agy_tools_ack: ['commands'], agy_tools_critical_confirmed: true });
+    expect(duringCall).toMatchObject({ status: 'Starting', finalAnswer: null, maxSeq: 0, agyToolsEnabled: { groups: ['commands'], titles: ['commands'] } });
+    expect(store.getState().maxSeq).toBe(0);
   });
 
   it('pause no cambia nada si el servidor falla', async () => {

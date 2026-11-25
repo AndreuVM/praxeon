@@ -1,8 +1,8 @@
-// Herramientas propias de agy que el usuario activa a mano (FE-015). Lógica pura de la configuración de misión.
+// Herramientas propias de agy que el usuario activa a mano (FE-015, FE-016). Lógica pura de la configuración de misión.
 //
 // Lo activado lo ejecuta agy por su cuenta, SIN la política, el supervisor ni el sandbox de PRAXEON, así que cada grupo exige una
-// confirmación explícita. Ni las herramientas ni las confirmaciones se guardan: viven solo en la configuración en memoria del panel
-// (no están en `CONFIG_FIELDS` ni en `pickConfig`) y no pasan a los paneles nuevos, de modo que se vuelven a pedir cada vez.
+// confirmación explícita, y los de riesgo crítico exigen además una segunda confirmación al iniciar la misión (como Full Access).
+// Ni las herramientas ni las confirmaciones se guardan: viven solo en la configuración en memoria del panel.
 
 export const isAgy = (provider) => ['agy', 'antigravity'].includes(String(provider || '').toLowerCase());
 
@@ -20,15 +20,44 @@ export function agySelection(config) {
 export function toggleGroup(config, id, on) {
   const tools = uniq(config?.agyTools).filter((t) => t !== id);
   const ack = uniq(config?.agyToolsAck).filter((t) => t !== id);
-  return { agyTools: on ? [...tools, id] : tools, agyToolsAck: ack };
+  const nextTools = on ? [...tools, id] : tools;
+  return {
+    agyTools: nextTools,
+    agyToolsAck: ack,
+    ...(ack.length === 0 ? { agyToolsConfirmedAt: null } : {}),
+  };
 }
 
-/** Confirmar (o retirar la confirmación de) un grupo ya activado. */
-export function confirmGroup(config, id, ok) {
+/** Confirmar (o retirar la confirmación de) un grupo ya activado. Registra cuándo se confirmó en la configuración. */
+export function confirmGroup(config, id, ok, when = null) {
   const tools = uniq(config?.agyTools);
   if (!tools.includes(id)) return { agyToolsAck: uniq(config?.agyToolsAck) };
   const ack = uniq(config?.agyToolsAck).filter((t) => t !== id);
-  return { agyToolsAck: ok ? [...ack, id] : ack };
+  const nextAck = ok ? [...ack, id] : ack;
+  return {
+    agyToolsAck: nextAck,
+    agyToolsConfirmedAt: nextAck.length > 0 ? (when || config?.agyToolsConfirmedAt || new Date().toISOString()) : null,
+  };
+}
+
+/** Grupos críticos ya confirmados en la configuración que exigen segunda confirmación al iniciar la misión. */
+export function criticalSelected(selection, catalog = []) {
+  if (!selection || selection.ack.length === 0) return [];
+  const byId = new Map((Array.isArray(catalog) ? catalog : []).map((g) => [g.id, g]));
+  return selection.ack
+    .map((id) => byId.get(id))
+    .filter((g) => g && (g.risk === 'critico' || g.requires_double_confirmation));
+}
+
+/** Texto del diálogo de segunda confirmación al iniciar una misión con herramientas críticas de agy. */
+export function criticalConfirmationPrompt(critGroups) {
+  const names = critGroups.map((g) => `• ${g.title}${g.unblinded ? ' (sin comprobación de rutas/destinos)' : ''}`).join('\n');
+  return (
+    'Vas a iniciar una misión activando herramientas CRÍTICAS propias de agy:\n\n' +
+    `${names}\n\n` +
+    'Estas herramientas las ejecuta agy directamente por su cuenta: NO pasan por la política, el supervisor ni los recibos de PRAXEON. ' +
+    'Ambas confirmaciones quedarán registradas en el log de eventos de la sesión. ¿Confirmas iniciar la misión?'
+  );
 }
 
 /** Aviso bajo el cuadro de mensaje: si hay herramientas activadas sin confirmar, no se envía. `null` si no hay nada que decir. */
@@ -36,22 +65,45 @@ export function agyNotice(selection, catalog = []) {
   if (!selection || selection.tools.length === 0) return null;
   const title = (id) => catalog.find((g) => g.id === id)?.title || id;
   if (selection.pending.length > 0) {
-    return { level: 'error', blocked: true, message: `Confirma o desmarca las herramientas de agy: ${selection.pending.map(title).join(', ')}. Las ejecuta agy por su cuenta, sin la política de PRAXEON.` };
+    return {
+      level: 'error',
+      blocked: true,
+      message: `Confirma o desmarca las herramientas de agy: ${selection.pending.map(title).join(', ')}. Las ejecuta agy por su cuenta, sin la política de PRAXEON.`,
+    };
   }
-  return { level: 'warn', blocked: false, message: `Herramientas de agy activadas (${selection.ack.map(title).join(', ')}): las ejecuta agy sin pasar por la política, el supervisor ni el sandbox de PRAXEON.` };
+  const crit = criticalSelected(selection, catalog);
+  if (crit.length > 0) {
+    return {
+      level: 'critical',
+      blocked: false,
+      message: `Herramientas críticas de agy activadas (${selection.ack.map(title).join(', ')}): las ejecuta agy sin pasar por la política, el supervisor ni el sandbox de PRAXEON. Al enviar se pedirá una segunda confirmación.`,
+    };
+  }
+  return {
+    level: 'warn',
+    blocked: false,
+    message: `Herramientas de agy activadas (${selection.ack.map(title).join(', ')}): las ejecuta agy sin pasar por la política, el supervisor ni el sandbox de PRAXEON.`,
+  };
 }
 
-/** Campos de la petición de misión. Solo se mandan los grupos confirmados (el servidor lo vuelve a exigir). */
-export function missionFields(config) {
+/** Campos de la petición de misión. Solo se mandan los grupos confirmados (el servidor exige además la segunda confirmación en críticos). */
+export function missionFields(config, opts = {}) {
   const sel = agySelection(config);
-  return sel.ack.length > 0 ? { agy_tools: sel.ack, agy_tools_ack: sel.ack } : {};
+  if (sel.ack.length === 0) return {};
+  const out = { agy_tools: sel.ack, agy_tools_ack: sel.ack };
+  if (config?.agyToolsConfirmedAt) out.agy_tools_config_confirmed_at = String(config.agyToolsConfirmedAt);
+  if (opts?.criticalConfirmed) {
+    out.agy_tools_critical_confirmed = true;
+    if (opts.launchConfirmedAt) out.agy_tools_launch_confirmed_at = String(opts.launchConfirmedAt);
+  }
+  return out;
 }
 
 /** La configuración que se copia a otros paneles o se recuerda: sin herramientas de agy ni confirmaciones. */
 export function withoutAgyTools(config) {
   if (!config || typeof config !== 'object') return config;
   // eslint-disable-next-line no-unused-vars
-  const { agyTools, agyToolsAck, ...rest } = config;
+  const { agyTools, agyToolsAck, agyToolsConfirmedAt, ...rest } = config;
   return rest;
 }
 

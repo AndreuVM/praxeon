@@ -163,11 +163,16 @@ skills, memoria, servidores MCP y hooks globales: unos 20-40 s por turno frente 
 activado por defecto en Windows (lo único verificado); `PRAXEON_AGY_ISOLATE=1`/`0` lo fuerza o lo desactiva. (La cifra de «unos 35 s el primer turno»
 de arriba corresponde al perfil del usuario.)
 
-**Activar herramientas de agy a mano.** En la configuración de la misión (Ajustes), con el proveedor agy, aparece el catálogo de
-herramientas: *Generación de imágenes* (el subagente `image-generator`; la imagen se limpia de metadatos y se muestra en el chat) y *Búsqueda
-web*. Están desactivadas y cada una pide una confirmación explícita, porque **lo activado lo ejecuta agy por su cuenta, sin pasar por la
-política, el supervisor ni el sandbox de PRAXEON**. No se guardan: se vuelven a pedir en cada panel y cada vez. Todo lo no activado sigue
-bloqueado. El navegador de agy no se puede ofrecer por este canal (en modo `-p` no está disponible).
+**Activar herramientas de agy a mano (FE-015, FE-016).** En los ajustes de la misión, con el proveedor `agy`, aparece el catálogo completo
+por nivel de riesgo: `medio` (*Generación de imágenes*, *Búsqueda web*, *Lectura de archivos del workspace*), `alto` (*Subagentes propios*,
+*Enjambre swarm*, *Mensajes entre conversaciones*) y `critico` (*Edición y escritura de archivos*, *Ejecución de comandos*, *Tareas programadas*,
+*Workflows de Python* y *Servidores MCP del usuario*). **Lo activado lo ejecuta agy por su cuenta, sin pasar por la política, el supervisor ni
+los recibos de PRAXEON**: cada grupo exige confirmación explícita y los críticos exigen **doble confirmación** (en ajustes y al iniciar la
+misión, validada en el servidor y anotada en el log con actor y fecha), mostrando «agy con herramientas propias activadas» mientras dura la
+misión. El hook `praxeon/agy_hook.py` falla cerrado: confina rutas al workspace resolviendo `..` y enlaces simbólicos, protege `.git`/`.env`/claves,
+filtra comandos con `shell_syntax` y `CommandClassifier` (rechazando riesgo `HIGH`/`CRITICAL`), rechaza argumentos desconocidos, aplica topes por
+turno y misión, redacta secretos y señala expresamente lo que no admite comprobación estática de rutas/destinos; el botón *Detener* mata el árbol
+de procesos de `agy`. No se guardan ni pasan a otros paneles. `ask_question` y el navegador integrado no existen en modo `-p`.
 
 ### 4. Recuperación Interactiva en Caliente (*Self-Healing / Fallback*)
 Si un proveedor experimenta un fallo de cuota (error HTTP 429), pérdida de conexión o clave inválida durante una sesión en vivo, PRAXEON no detiene el proceso abruptamente: despliega un menú interactivo en terminal que permite alternar a otro proveedor (ej. de Gemini a Groq o a Ollama local) e introducir una clave al vuelo sin perder la memoria acumulada de la sesión.

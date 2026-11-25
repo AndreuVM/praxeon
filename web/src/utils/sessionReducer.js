@@ -68,7 +68,7 @@ export function describeEvent(ev, executionMode) {
     case 'workflow.node_completed': return `[FLUJO] Nodo «${p?.node_name || p?.node_id}» completado por ${p?.agent_name || 'agente'}`;
     case 'session.completed': return `Misión completada: ${p?.summary || 'terminó correctamente'}`;
     case 'workspace.file_conflict': return `[CONFLICTO] ${p?.message || `Otra sesión modificó '${p?.path}'`}`;
-    case 'agy.tools_enabled': return `[AGY] Herramientas activadas por el usuario: ${(p?.titles || p?.groups || []).join(', ')}. Las ejecuta agy sin la política de PRAXEON.`;
+    case 'agy.tools_enabled': return `[AGY] Herramientas activadas por el usuario${p?.actor ? ` (${p.actor})` : ''}: ${(p?.titles || p?.groups || []).join(', ')}. Las ejecuta agy sin la política de PRAXEON.`;
     case 'agy.tool_used': return `[AGY] Herramientas usadas: ${(p?.tools || []).map((t) => (t.detail ? `${t.name} (${t.detail})` : t.name)).join(', ') || 'ninguna'}${p?.denied ? ` · ${p.denied} bloqueada(s)` : ''}`;
     case 'agy.image_generated': return `[AGY] Imagen generada: ${p?.name || p?.rel_path}`;
     default: return `[${evType}]`;
@@ -459,6 +459,14 @@ export function reduceEvent(state, ev, ctx = {}) {
       runtime: { ...session.runtime, executionTime: 'Completed' },
     };
     isRunning = false;
+  }
+
+  if (evType === 'agy.tools_enabled') {
+    session = { ...session, agyToolsEnabled: ev.payload };
+  }
+
+  if (evType === 'agy.tool_used') {
+    session = { ...session, agyToolsUsed: [...(session.agyToolsUsed || []), ev.payload] };
   }
 
   if (evType === 'agy.image_generated') {

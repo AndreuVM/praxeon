@@ -456,6 +456,14 @@ export async function resumeMission(sessionId) {
   return await res.json();
 }
 
+export async function stopMission(sessionId) {
+  const res = await authFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/stop`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  return await res.json();
+}
+
 export async function fetchContext(workspaceRoot = null) {
   try {
     const url = workspaceRoot ? `${API_BASE}/context?workspace_root=${encodeURIComponent(workspaceRoot)}` : `${API_BASE}/context`;

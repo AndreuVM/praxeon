@@ -24,5 +24,12 @@ def get_providers(
 
 @router.get("/agy/tools", response_model=APIResponse[dict[str, Any]])
 def get_agy_tools() -> APIResponse[dict[str, Any]]:
-    """Herramientas propias de agy que se pueden activar a mano, con su nivel de riesgo y el aviso que el usuario debe confirmar."""
-    return APIResponse(data={"groups": agy_tools.catalog(), "images_available": vision.available()})
+    """Herramientas propias de agy que se pueden activar a mano, con su nivel de riesgo, avisos y lo que no se puede blindar."""
+    return APIResponse(
+        data={
+            "groups": agy_tools.catalog(),
+            "images_available": vision.available(),
+            "unsupported": dict(agy_tools.UNSUPPORTED_TOOLS),
+            "unblinded_limits": list(agy_tools.UNBLINDED_LIMITS),
+        }
+    )

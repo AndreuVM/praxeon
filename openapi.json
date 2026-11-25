@@ -3917,7 +3917,7 @@
           "Providers"
         ],
         "summary": "Get Agy Tools",
-        "description": "Herramientas propias de agy que se pueden activar a mano, con su nivel de riesgo y el aviso que el usuario debe confirmar.",
+        "description": "Herramientas propias de agy que se pueden activar a mano, con su nivel de riesgo, avisos y lo que no se puede blindar.",
         "operationId": "get_agy_tools_v1_providers_agy_tools_get",
         "parameters": [
           {
@@ -12283,7 +12283,39 @@
               }
             ],
             "title": "Agy Tools Ack",
-            "description": "Grupos de agy_tools que el usuario ha confirmado explícitamente; cada grupo activado debe estar aquí o la petición se rechaza"
+            "description": "Grupos de agy_tools que el usuario ha confirmado explícitamente en la configuración; cada grupo activado debe estar aquí o la petición se rechaza"
+          },
+          "agy_tools_critical_confirmed": {
+            "type": "boolean",
+            "title": "Agy Tools Critical Confirmed",
+            "description": "Segunda confirmación explícita al iniciar la misión cuando agy_tools incluye grupos de riesgo crítico (escritura de archivos, comandos, tareas programadas, workflows o MCP)",
+            "default": false
+          },
+          "agy_tools_config_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agy Tools Config Confirmed At",
+            "description": "Marca temporal ISO-8601 de la confirmación en la configuración"
+          },
+          "agy_tools_launch_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agy Tools Launch Confirmed At",
+            "description": "Marca temporal ISO-8601 de la segunda confirmación al iniciar la misión"
           },
           "attachments": {
             "anyOf": [

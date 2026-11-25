@@ -1,7 +1,9 @@
 """Rutas REST para gestión de sesiones y propuestas de acción (praxeon/server/routes/sessions.py)."""
 
+from datetime import UTC, datetime
 import os
-from praxeon.server.services.auth_service import constant_time_equals
+from praxeon.server.auth_deps import get_current_tenant
+from praxeon.server.services.auth_service import TenantContext, constant_time_equals
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -45,22 +47,55 @@ def ensure_full_access_available(execution_mode: str | None, service: Any) -> No
         )
 
 
-def agy_tools_selection(req: RunMissionRequest) -> list[str]:
-    """Grupos de herramientas de agy pedidos, ya validados y CONFIRMADOS (400 si no): lo activado lo ejecuta agy sin la política de PRAXEON."""
+def agy_tools_selection(req: RunMissionRequest, tenant: TenantContext | None = None) -> tuple[list[str], dict[str, Any] | None]:
+    """Grupos de herramientas de agy pedidos, ya validados y CONFIRMADOS (con doble confirmación si son críticos; 400 si no)."""
     if not req.agy_tools:
-        return []
+        return [], None
     if (req.llm_provider or "").lower().strip() not in ("agy", "antigravity"):
         raise HTTPException(status_code=400, detail="Las herramientas de agy solo se pueden activar con el proveedor agy.")
     try:
-        chosen = list(agy_tools.validate(req.agy_tools, req.agy_tools_ack))
+        chosen = list(
+            agy_tools.validate(
+                req.agy_tools,
+                req.agy_tools_ack,
+                critical_confirmed=bool(req.agy_tools_critical_confirmed),
+            )
+        )
+        active = workspace_files.workspace_root()
         if any(agy_tools.GROUPS[g].needs_images for g in chosen):
-            # lo generado se guarda en el workspace activo: la misión no puede apuntar a otra carpeta
-            active = workspace_files.workspace_root()
             if req.workspace_root and os.path.realpath(req.workspace_root) != os.path.realpath(active):
                 raise ValueError("Las imágenes generadas se guardan en el workspace activo y esta misión usa otra carpeta.")
+        if agy_tools.needs_workspace(chosen):
+            target_ws = req.workspace_root or str(active)
+            if not os.path.isdir(target_ws):
+                raise ValueError("La carpeta de trabajo indicada para las herramientas de agy no existe.")
     except (ValueError, workspace_files.WorkspacePathError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return chosen
+
+    now_iso = datetime.now(UTC).isoformat()
+    actor = tenant.user_id if isinstance(tenant, TenantContext) else "local_operator"
+    role = tenant.role.value if isinstance(tenant, TenantContext) else "admin"
+    crit = agy_tools.critical_groups(chosen)
+    audit: dict[str, Any] = {
+        "actor": actor,
+        "role": role,
+        "confirmed_at": now_iso,
+        "config_confirmation": {
+            "actor": actor,
+            "role": role,
+            "at": req.agy_tools_config_confirmed_at or now_iso,
+            "groups": chosen,
+        },
+        "double_confirmation_required": bool(crit),
+    }
+    if crit:
+        audit["launch_confirmation"] = {
+            "actor": actor,
+            "role": role,
+            "at": req.agy_tools_launch_confirmed_at or now_iso,
+            "critical_groups": crit,
+        }
+    return chosen, audit
 
 
 def attachments_prompt_block(req: RunMissionRequest) -> tuple[str | None, list[str]]:
@@ -95,12 +130,13 @@ def attachments_prompt_block(req: RunMissionRequest) -> tuple[str | None, list[s
 def run_mission(
     req: RunMissionRequest,
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[SessionSummaryResponse]:
     """Inicia una nueva misión interactiva con ejecución y supervisión en tiempo real."""
     ensure_full_access_available(req.execution_mode, service)
     full_access_authorized = is_full_access_authorized(req.execution_mode, req.full_access_confirmed)
     prompt_context, image_paths = attachments_prompt_block(req)
-    agy_groups = agy_tools_selection(req)
+    agy_groups, agy_audit = agy_tools_selection(req, tenant)
     try:
         meta = service.start_mission(
             workflow_id=req.workflow_id,
@@ -128,6 +164,7 @@ def run_mission(
                 "created_by": "api_client",
                 "full_access_authorized_by_operator": full_access_authorized,
                 "require_step_confirmation": bool(req.require_step_confirmation),
+                **({"agy_tools_audit": agy_audit} if agy_audit else {}),
             },
         )
     except MissionLimitError as exc:

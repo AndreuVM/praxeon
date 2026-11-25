@@ -126,7 +126,7 @@ def make(env, groups, **kw):
 # ---------------------------------------------------------------------------------------------------------- catálogo y confirmación
 def test_catalog_lists_the_groups_with_risk_and_a_warning():
     cat = {g["id"]: g for g in agy_tools.catalog()}
-    assert set(cat) == {"images", "web_search"}
+    assert set(cat) == {"images", "web_search", "file_read", "file_write", "commands", "subagents", "swarm", "messages", "schedule", "workflows", "mcp"}
     for g in cat.values():
         assert g["risk"] in agy_tools.RISK_LEVELS and "sin pasar por la política" in g["warning"] and g["title"] and g["summary"]
     assert "invoke_subagent:image-generator" in cat["images"]["tools"] and cat["web_search"]["tools"] == ["search_web"]
@@ -273,7 +273,7 @@ def test_the_enabled_groups_install_the_allowlist_hook_inside_the_session(env):
         root = Path(session.workdir)
         cmd = json.loads((root / ".agents" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert "agy_hook.py" in cmd and " -I " in cmd and "carpeta con espacios" in cmd     # ruta con espacios, entre comillas
-        assert json.loads((root / "agy_policy.json").read_text(encoding="utf-8")) == {"tools": ["search_web"], "subagents": [], "caps": {"search_web": 8}}
+        assert json.loads((root / "agy_policy.json").read_text(encoding="utf-8")) == {"tools": ["search_web"], "subagents": [], "caps": {"search_web": 8}, "mission_caps": {"search_web": 30}}
         assert (root / "agy_hook.py").read_text(encoding="utf-8") == Path(agy_hook.__file__).read_text(encoding="utf-8")
         assert (root / "turn").read_text() == "1"
     finally:
@@ -683,9 +683,13 @@ def test_factory_passes_the_groups(monkeypatch):
     assert create_agent_llm(provider="agy").enabled_tools == ()
 
 
-def test_the_hook_runs_alone_with_python_dash_i():
-    src = Path(agy_hook.__file__).read_text(encoding="utf-8")
-    assert "import praxeon" not in src and "from praxeon" not in src                # el hook corre solo, con `python -I`
+def test_the_hook_runs_alone_with_python_dash_i(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    pol = {"tools": ["run_command"], "subagents": [], "caps": {"run_command": 5}, "workspace_root": str(ws), "package_root": str(Path(agy_hook.__file__).resolve().parent.parent)}
+    ok = run_hook(tmp_path, pol, json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}}))
+    bad = run_hook(tmp_path, pol, json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /"}}}))
+    assert ok.returncode == 0 and bad.returncode == 2
 
 
 @pytest.mark.skipif(not shutil.which("agy") or os.environ.get("PRAXEON_TEST_REAL_AGY") != "1",

@@ -218,6 +218,10 @@ class BaseAgentLLM(ABC):
         """Libera recursos de la conversación (procesos abiertos, etc.). Por defecto no hace nada."""
         return None
 
+    def abort(self) -> None:
+        """Corta de inmediato cualquier operación en curso (botón Detener). Por defecto no hace nada."""
+        return None
+
 
 class OpenAICompatibleLLM(BaseAgentLLM):
     """Cliente universal compatible con OpenAI (Ollama, LM Studio, Groq, OpenRouter, Mistral, etc.)."""
@@ -565,8 +569,10 @@ class _CliSession:
     cli_name = "la CLI de Claude"
     thread_name = "praxeon-claude-cli"
 
-    def __init__(self, cmd: list[str], env: dict[str, str], workdir: str) -> None:
+    def __init__(self, cmd: list[str], env: dict[str, str], workdir: str, *, cleanup_dirs: tuple[str, ...] | None = None) -> None:
         self.workdir = workdir
+        self._cleanup_dirs = tuple(cleanup_dirs) if cleanup_dirs is not None else (workdir,)
+        self.aborted = False
         self.users: list[str] = []   # textos user ya entregados al proceso (para validar que la conversación continúa)
         self.n_turns = 0             # nº de mensajes de la conversación que el proceso ya conoce
         self.cost_total = 0.0        # coste acumulado (USD) que informa la CLI en este proceso
@@ -628,17 +634,35 @@ class _CliSession:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"[{self.label}] Timeout tras {timeout:.0f}s esperando a {self.cli_name}.")
 
+    def kill_tree(self) -> None:
+        """Mata inmediatamente el árbol de procesos de la CLI (incluidos subagentes y comandos hijos)."""
+        self.aborted = True
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        if self.proc.poll() is not None:
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True, timeout=5, check=False)  # nosec B603, B607
+            except Exception:  # noqa: BLE001, S110
+                pass
+        try:
+            self.proc.kill()
+        except Exception:  # noqa: BLE001, S110
+            pass
+
     def close(self) -> None:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
             self.proc.wait(timeout=3)
         except Exception:  # noqa: BLE001 - limpieza del proceso hijo: cualquier fallo al cerrarlo se resuelve matándolo
-            try:
-                self.proc.kill()
-            except Exception:  # noqa: BLE001, S110 - limpieza del proceso hijo: si ni kill() funciona ya no hay nada más que hacer
-                pass
-        shutil.rmtree(self.workdir, ignore_errors=True)
+            self.kill_tree()
+        for d in self._cleanup_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class ClaudeCLILLM(BaseAgentLLM):
@@ -662,6 +686,8 @@ class ClaudeCLILLM(BaseAgentLLM):
         self._executable = executable or shutil.which(self._BINARY)
         self._timeout = timeout
         self._sessions: dict[Any, _CliSession] = {}
+        self._live_sessions: set[_CliSession] = set()
+        self._live_lock = threading.Lock()
         self._lock = threading.RLock()
         if not self._executable:
             raise ValueError(self._MISSING)
@@ -701,7 +727,16 @@ class ClaudeCLILLM(BaseAgentLLM):
     def _drop(self, key: Any) -> None:
         session = self._sessions.pop(key, None)
         if session is not None:
+            with self._live_lock:
+                self._live_sessions.discard(session)
             session.close()
+
+    def abort(self) -> None:
+        """Corta de inmediato todos los procesos CLI vivos sin bloquearse en el turno en curso."""
+        with self._live_lock:
+            live = list(self._live_sessions)
+        for session in live:
+            session.kill_tree()
 
     def end_session(self) -> None:
         """Cierra todos los procesos abiertos (al terminar el nodo o la misión)."""
@@ -740,6 +775,8 @@ class ClaudeCLILLM(BaseAgentLLM):
                 while len(self._sessions) >= self.MAX_SESSIONS:
                     self._drop(next(iter(self._sessions)))
                 session = self._open(system)
+                with self._live_lock:
+                    self._live_sessions.add(session)
                 self._sessions[key] = session
                 outgoing = turns[0][1] if len(turns) == 1 and turns[0][0] == "user" else self._transcript(turns)
                 outgoing = self._first_message(system, outgoing)
@@ -929,12 +966,21 @@ class AgyCLILLM(ClaudeCLILLM):
         executable: str | None = None,
         timeout: float = 300.0,
         tools: tuple[str, ...] | list[str] | None = None,
+        workspace_root: str | None = None,
     ) -> None:
+        max_turn_env = os.environ.get("PRAXEON_AGY_MAX_TURN_SECONDS", "").strip()
+        if max_turn_env:
+            try:
+                timeout = min(timeout, max(5.0, float(max_turn_env)))
+            except ValueError:
+                pass
         super().__init__(model=model, executable=executable, timeout=timeout)
         from praxeon import agy_tools
 
         self._tools = tuple(tools or ())
-        self._policy = agy_tools.build_policy(self._tools) if self._tools else None
+        self._workspace_root = os.path.realpath(workspace_root) if workspace_root and os.path.isdir(workspace_root) else None
+        pkg_root = str(Path(__file__).resolve().parent.parent) if self._workspace_root else None
+        self._policy = agy_tools.build_policy(self._tools, workspace_root=self._workspace_root, package_root=pkg_root) if self._tools else None
         self._activity: dict[str, Any] = {"tools": [], "denied": 0, "images": []}
 
     @property
@@ -953,40 +999,76 @@ class AgyCLILLM(ClaudeCLILLM):
         """Comando del hook. Un solo par de comillas por argumento: agy lo ejecuta con el shell del sistema."""
         return f"{self._quote(sys.executable)} -I {self._quote(str(hook))} {self._quote(str(policy))} {self._quote(str(state))}"
 
+    def _build_settings(self) -> dict[str, Any]:
+        from praxeon import agy_tools
+
+        allowed_cats = set(agy_tools.allowed_permissions(self._tools))
+        if not allowed_cats:
+            return _AGY_SETTINGS
+        return {
+            "toolPermission": "request-review",
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "allow": [f"{c}(*)" for c in _AGY_DENIED_CATEGORIES if c in allowed_cats],
+                "ask": [],
+                "deny": [f"{c}(*)" for c in _AGY_DENIED_CATEGORIES if c not in allowed_cats],
+            },
+        }
+
     def _open(self, system: str) -> _CliSession:
+        from praxeon import agy_tools
+
+        real_home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or Path.home())
         env = {k: v for k, v in os.environ.items() if k not in self._STRIP_ENV}
-        workdir = tempfile.mkdtemp(prefix="praxeon-agy-")
-        root = Path(workdir)
+        state_dir = tempfile.mkdtemp(prefix="praxeon-agy-")
+        root = Path(state_dir)
+        use_ws = bool(self._workspace_root and agy_tools.needs_workspace(self._tools))
+        cwd = str(self._workspace_root) if use_ws else state_dir
+        session_agy_home: Path | None = None
         try:
             if self._isolate_profile():
                 profile = self._profile_dir()
                 profile.mkdir(parents=True, exist_ok=True)
-                env["USERPROFILE"] = env["HOME"] = str(profile)      # agy busca su configuración, plugins y memoria bajo la carpeta de usuario
                 self._prune_profile()
+                if agy_tools.needs_mcp(self._tools):
+                    user_mcp = real_home / ".gemini" / "config" / "mcp_config.json"
+                    if user_mcp.is_file():
+                        mcp_profile = root / "agy-mcp-profile"
+                        (mcp_profile / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(user_mcp, mcp_profile / ".gemini" / "config" / "mcp_config.json")
+                        profile = mcp_profile
+                        if not os.environ.get("PRAXEON_AGY_HOME"):
+                            session_agy_home = mcp_profile / ".gemini" / "antigravity-cli"
+                env["USERPROFILE"] = env["HOME"] = str(profile)      # agy busca su configuración, plugins y memoria bajo la carpeta de usuario
             (root / ".agents").mkdir()
-            # copia del hook DENTRO de la sesión: no depende de dónde esté instalado PRAXEON. Sin herramientas activadas la política es
-            # vacía y el hook las bloquea todas, pero con el mensaje que le dice al modelo que escriba la acción como texto.
+            # copia del hook DENTRO de state_dir: no ensucia el workspace del usuario. Con herramientas de workspace activas
+            # agy arranca en el workspace real y descubre el hook mediante `--add-dir <state_dir>` con nombre único por sesión.
             policy_data = self._policy if self._policy is not None else {"tools": [], "subagents": [], "caps": {}}
             hook = root / "agy_hook.py"
             shutil.copyfile(Path(__file__).with_name("agy_hook.py"), hook)
             policy = root / "agy_policy.json"
             policy.write_text(json.dumps(policy_data), encoding="utf-8")
-            hooks = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": self._hook_command(hook, policy, root)}]}]}}
+            hook_name = f"praxeon-gate-{root.name}" if use_ws else "hooks"
+            hooks = {hook_name: {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": self._hook_command(hook, policy, root)}]}]}}
             allowed = set(policy_data["tools"]) | ({"invoke_subagent"} if policy_data["subagents"] else set())
             (root / ".agents" / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
             settings = root / "praxeon-agy-settings.json"
-            settings.write_text(json.dumps(_AGY_SETTINGS), encoding="utf-8")
+            settings.write_text(json.dumps(self._build_settings()), encoding="utf-8")
             cmd = [
                 self._executable, "--input-format", "stream-json", "--output-format", "stream-json", "--model", self._model,
-                "--settings", str(settings), "--disable-slash-commands", "--sandbox", "-p=",
+                "--settings", str(settings), "--disable-slash-commands", "--sandbox",
             ]
-            session = _AgySession(cmd, env, workdir)
+            if use_ws:
+                cmd += ["--add-dir", state_dir]
+            cmd.append("-p=")
+            session = _AgySession(cmd, env, cwd, cleanup_dirs=(state_dir,))
             session.allowed_tools = frozenset(allowed)
-            session.state_dir = workdir
+            session.state_dir = state_dir
+            session.agy_home_override = session_agy_home  # type: ignore[attr-defined]
             session.blocked_tools, session.executed_tools, session.notices = [], [], []
             return session
         except OSError as exc:
-            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(state_dir, ignore_errors=True)
             raise ConnectionError(f"[agy] No se pudo ejecutar la CLI de agy: {exc}") from exc
 
     def _first_message(self, system: str, text: str) -> str:
@@ -997,9 +1079,14 @@ class AgyCLILLM(ClaudeCLILLM):
         from praxeon import agy_tools
 
         names = ", ".join(agy_tools.GROUPS[g].title.lower() for g in self._tools)
+        ws_hint = (
+            f"Si usas herramientas propias de archivos o comandos, trabaja únicamente dentro de '{self._workspace_root}' (ignora cualquier carpeta auxiliar 'praxeon-agy-*'). "
+            if self._workspace_root else ""
+        )
         return (
             "Eres un módulo de razonamiento. Solo tienes activadas estas capacidades: " + names + ". Úsalas solo si la tarea las pide; "
-            "cualquier otra herramienta tuya está desactivada y se bloquea. Responde con texto siguiendo exactamente las instrucciones anteriores. " + _AGY_SAME_NAMES
+            "cualquier otra herramienta tuya está desactivada y se bloquea. " + ws_hint
+            + "Responde con texto siguiendo exactamente las instrucciones anteriores. " + _AGY_SAME_NAMES
         )
 
     # ---------------------------------------------------------------------------------------- resultado y actividad
@@ -1105,7 +1192,8 @@ class AgyCLILLM(ClaudeCLILLM):
         """Carpeta de artefactos de esta conversación, solo si está DENTRO de `<agy>/brain/` (nunca una ruta que dé agy sin comprobar)."""
         if not session.conversation_id:
             return None
-        brain = (self._agy_home() / "brain").resolve()
+        home = getattr(session, "agy_home_override", None) or self._agy_home()
+        brain = (home / "brain").resolve()
         try:
             resolved = (brain / session.conversation_id).resolve()
         except (OSError, ValueError):
@@ -1375,6 +1463,7 @@ def create_agent_llm(
     timeout: float = 120.0,
     max_tokens: int = 1024,
     agy_tools: tuple[str, ...] | list[str] | None = None,
+    workspace_root: str | None = None,
 ) -> BaseAgentLLM:
     """Fábrica universal para inicializar el cliente LLM del Agente Autónomo.
 
@@ -1577,7 +1666,12 @@ def create_agent_llm(
 
     # Proveedor: CLI de Antigravity (agy), solo como LLM y con sus herramientas bloqueadas (nunca se elige en modo auto)
     elif prov_key in ("agy", "antigravity"):
-        return AgyCLILLM(model=model or PROVIDER_PRESETS["agy"]["default_model"], timeout=max(timeout, 300.0), tools=agy_tools)
+        return AgyCLILLM(
+            model=model or PROVIDER_PRESETS["agy"]["default_model"],
+            timeout=max(timeout, 300.0),
+            tools=agy_tools,
+            workspace_root=workspace_root,
+        )
 
     elif prov_key in ("simulator", "simulated"):
         return SimulatedAgentLLM(model_name=model or "simulated-agent-v04")

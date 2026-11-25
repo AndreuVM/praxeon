@@ -25,6 +25,8 @@ export function cleanThought(raw) {
 export function deriveChatState(eventsOldestFirst) {
   const thoughts = [];
   const milestones = [];
+  const agyActivity = [];
+  let agyToolsEnabled = null;
   const running = new Map(); // nodos de workflow empezados y aún sin terminar
   let currentThought = '';
   let finalAnswer = null;
@@ -46,6 +48,15 @@ export function deriveChatState(eventsOldestFirst) {
         source: payload.source || 'LLM',
         agentName: payload.workflow_node?.agent_name || null,
         nodeName: payload.workflow_node?.node_name || null,
+      });
+    } else if ((ev.type || ev.event_type) === 'agy.tools_enabled') {
+      agyToolsEnabled = payload;
+    } else if ((ev.type || ev.event_type) === 'agy.tool_used') {
+      agyActivity.push({
+        key: ev.seq || ev.sequence || ev.event_id || `agy-${agyActivity.length + 1}`,
+        step: payload.step || 1,
+        tools: Array.isArray(payload.tools) ? payload.tools : [],
+        denied: Number(payload.denied) || 0,
       });
     } else if (ev.type === 'workflow.node_started') {
       running.set(`${payload.node_id}#${payload.iteration}`, payload);
@@ -95,6 +106,8 @@ export function deriveChatState(eventsOldestFirst) {
   return {
     thoughts,
     milestones,
+    agyToolsEnabled,
+    agyActivity,
     activeNode: [...running.values()].pop() || null,
     currentThought,
     finalAnswer,
@@ -108,7 +121,7 @@ export function rebuildChatFromSession({ goal, events, finalAnswer, createdAt })
   const time = createdAt ? new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Histórico';
   const messages = [];
   if (goal) messages.push({ id: `rebuilt-user-${createdAt || goal.length}`, role: 'user', text: goal, time });
-  if (state.thoughts.length > 0 || state.finalAnswer || finalAnswer) {
+  if (state.thoughts.length > 0 || state.agyActivity.length > 0 || state.finalAnswer || finalAnswer) {
     messages.push({
       id: `rebuilt-assistant-${createdAt || goal?.length || 0}`,
       role: 'assistant',
@@ -116,6 +129,8 @@ export function rebuildChatFromSession({ goal, events, finalAnswer, createdAt })
       time,
       thoughts: state.thoughts,
       milestones: state.milestones,
+      agyToolsEnabled: state.agyToolsEnabled,
+      agyActivity: state.agyActivity,
       currentThought: state.currentThought,
       finalAnswer: state.finalAnswer || finalAnswer || null,
     });

@@ -87,7 +87,7 @@ def wait_for(client, sid, event_type, timeout=60):
 def test_the_catalog_endpoint_lists_the_groups_for_the_interface(api):
     client, _, _ = api
     data = client.get("/v1/providers/agy/tools").json()["data"]
-    assert {g["id"] for g in data["groups"]} == {"images", "web_search"} and data["images_available"] is True
+    assert {g["id"] for g in data["groups"]} == {"images", "web_search", "file_read", "file_write", "commands", "subagents", "swarm", "messages", "schedule", "workflows", "mcp"} and data["images_available"] is True and "ask_question" in data["unsupported"] and data["unblinded_limits"]
     assert all(g["risk"] and g["warning"] and g["title"] for g in data["groups"])
 
 

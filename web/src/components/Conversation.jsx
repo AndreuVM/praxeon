@@ -15,7 +15,8 @@ import { filesFromTransfer, hasFiles, visionNotice } from '../utils/attachmentRu
 import AgyToolsPicker from './AgyToolsPicker';
 import useAgyTools from './useAgyTools';
 import GeneratedImages from './GeneratedImages';
-import { agyNotice, agySelection, isAgy, missionFields, slowModelNotice } from '../utils/agyTools';
+import { confirmDialog } from './Dialogs';
+import { agyNotice, agySelection, criticalConfirmationPrompt, criticalSelected, isAgy, missionFields, slowModelNotice } from '../utils/agyTools';
 
 /** Posición del último mensaje del asistente (-1 si no hay): los mensajes del operador pueden ir detrás. */
 function lastAssistantIndex(messages) {
@@ -245,8 +246,8 @@ export default function Conversation({
     if (events.length === lastEventCountRef.current) return;
     lastEventCountRef.current = events.length;
 
-    // Razonamiento, hitos y agente en control derivados de los eventos (del más antiguo al más reciente)
-    const { thoughts, milestones, activeNode, currentThought: currentThoughtText } = deriveChatState([...events].reverse());
+    // Razonamiento, hitos, actividad nativa de agy y agente en control derivados de los eventos (del más antiguo al más reciente)
+    const { thoughts, milestones, agyToolsEnabled, agyActivity, activeNode, currentThought: currentThoughtText } = deriveChatState([...events].reverse());
 
     queueMicrotask(() => {
       setMessages((prev) => {
@@ -260,6 +261,8 @@ export default function Conversation({
               ...lastMsg,
               thoughts: thoughts.length > 0 ? thoughts : lastMsg.thoughts,
               milestones: milestones.length > 0 ? milestones : lastMsg.milestones,
+              agyToolsEnabled: agyToolsEnabled || session.agyToolsEnabled || lastMsg.agyToolsEnabled || null,
+              agyActivity: agyActivity.length > 0 ? agyActivity : lastMsg.agyActivity,
               activeNode: activeNode || null,
               currentThought: currentThoughtText || lastMsg.currentThought,
               status: session.status === 'Completed' || session.finalAnswer ? 'completed' : 'running',
@@ -272,7 +275,7 @@ export default function Conversation({
         return prev;
       });
     });
-  }, [events, isRunning, session.status, session.finalAnswer, session.generatedImages, setMessages]);
+  }, [events, isRunning, session.status, session.finalAnswer, session.generatedImages, session.agyToolsEnabled, setMessages]);
 
   // Si la sesión concluye, asegurar que el mensaje del asistente refleje el estado completado
   useEffect(() => {
@@ -299,7 +302,7 @@ export default function Conversation({
     }
   }, [session.status, session.finalAnswer, session.generatedImages, setMessages]);
 
-  const handleSend = (e) => {
+  const handleSend = async (e) => {
     e?.preventDefault();
     const task = inputText.trim();
     if (!task) return;
@@ -308,6 +311,20 @@ export default function Conversation({
       return; // el aviso de confirmación ya está visible bajo el campo de texto
     }
     if (attach.uploading || visionNote?.blocked || agyNote?.blocked) return;   // espera a los adjuntos; una imagen no se manda a un modelo que no la admite
+
+    const sel = agySelection(effectiveConfig);
+    const critGroups = criticalSelected(sel, agyCatalog.data?.groups);
+    let launchConfirmedAt = null;
+    if (critGroups.length > 0) {
+      const ok = await confirmDialog(criticalConfirmationPrompt(critGroups), {
+        title: 'Confirmar herramientas críticas de agy',
+        confirmLabel: 'Sí, iniciar misión',
+        cancelLabel: 'Cancelar',
+        danger: true,
+      });
+      if (!ok) return;
+      launchConfirmedAt = new Date().toISOString();
+    }
 
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
@@ -333,6 +350,10 @@ export default function Conversation({
       time: timeStr,
       currentThought: 'Iniciando sesión supervisada y conectando con el modelo...',
       thoughts: [],
+      agyToolsEnabled: sel.ack.length > 0
+        ? { groups: sel.ack, titles: sel.ack.map((id) => agyCatalog.data?.groups?.find((g) => g.id === id)?.title || id) }
+        : null,
+      agyActivity: [],
       finalAnswer: null,
     };
 
@@ -370,7 +391,7 @@ export default function Conversation({
       workflow_id: workflowId || undefined,
       chat_history: history.length > 0 ? history : undefined,
       attachments: attachedPaths.length > 0 ? attachedPaths : undefined,
-      ...missionFields(effectiveConfig),
+      ...missionFields(effectiveConfig, critGroups.length > 0 ? { criticalConfirmed: true, launchConfirmedAt } : {}),
     });
   };
 
@@ -515,11 +536,63 @@ export default function Conversation({
             ))}
           </div>
     );
+    const agyEnabledInfo = msg.agyToolsEnabled || (isActivelyThinking ? session.agyToolsEnabled : null);
+    const agyActivityNode = msg.agyActivity?.length > 0 && (
+      <div
+        role="region"
+        aria-label="Herramientas propias usadas por agy"
+        style={{
+          width: 'min(100%, 540px)',
+          border: '1px solid var(--line)',
+          borderRadius: 'var(--r-card)',
+          padding: '8px 12px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          fontSize: 'var(--fs-secondary)',
+        }}
+      >
+        <div style={{ fontSize: 'var(--fs-label)', color: 'var(--warn, #d9a441)', fontWeight: 600 }}>
+          Ejecutado por agy (sin política ni supervisor de PRAXEON)
+        </div>
+        {msg.agyActivity.map((act) => (
+          <div key={act.key} style={{ color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+            <span>Turno {act.step}: </span>
+            <span style={{ color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-code)' }}>
+              {act.tools.map((t) => (t.detail ? `${t.name} (${t.detail})` : t.name)).join(', ') || 'ninguna permitida'}
+            </span>
+            {act.denied > 0 && <span style={{ color: 'var(--bad, #e5484d)' }}>{` · ${act.denied} bloqueada(s) por el hook`}</span>}
+          </div>
+        ))}
+      </div>
+    );
     // Con la respuesta final entregada, el razonamiento se pliega en un único bloque desplegable
-    const collapsed = Boolean(msg.finalAnswer) && !isActivelyThinking && (thoughtsList.length > 0 || msg.milestones?.length > 0);
+    const collapsed = Boolean(msg.finalAnswer) && !isActivelyThinking && (thoughtsList.length > 0 || msg.milestones?.length > 0 || msg.agyActivity?.length > 0);
     return (
       <React.Fragment key={msg.id}>
+        {isActivelyThinking && agyEnabledInfo && (
+          <div
+            role="status"
+            className="rise"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              alignSelf: 'flex-start',
+              padding: '5px 10px',
+              borderRadius: 'var(--r-card)',
+              border: '1px solid var(--bad, #e5484d)',
+              color: 'var(--bad, #e5484d)',
+              fontSize: 'var(--fs-secondary)',
+              fontWeight: 600,
+            }}
+          >
+            <AlertTriangle size={13} />
+            <span>agy con herramientas propias activadas · sin política ni supervisor de PRAXEON</span>
+          </div>
+        )}
         {!collapsed && stepsNode}
+        {!collapsed && agyActivityNode}
 
         {isActivelyThinking && thoughtsList.length === 0 && (
           <div className="rise" style={{ display: 'flex', alignItems: 'center', gap: '9px', color: 'var(--muted)', fontSize: 'var(--fs-chat)' }}>
@@ -552,6 +625,7 @@ export default function Conversation({
             </summary>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '14px' }}>
               {stepsNode}
+              {agyActivityNode}
               {milestonesNode}
             </div>
           </details>
@@ -816,7 +890,14 @@ export default function Conversation({
           {agyNote && (
             <div
               role="status"
-              style={{ fontSize: 12, padding: '4px 8px', borderRadius: 6, color: agyNote.level === 'error' ? 'var(--bad, #e5484d)' : 'var(--muted)', background: agyNote.level === 'error' ? 'rgba(229,72,77,.10)' : 'transparent', border: agyNote.level === 'warn' ? '1px solid var(--line)' : '0' }}
+              style={{
+                fontSize: 12,
+                padding: '4px 8px',
+                borderRadius: 6,
+                color: agyNote.level === 'error' || agyNote.level === 'critical' ? 'var(--bad, #e5484d)' : 'var(--muted)',
+                background: agyNote.level === 'error' || agyNote.level === 'critical' ? 'rgba(229,72,77,.10)' : 'transparent',
+                border: agyNote.level === 'warn' ? '1px solid var(--line)' : agyNote.level === 'critical' ? '1px solid var(--bad, #e5484d)' : '0',
+              }}
             >
               {agyNote.message}
             </div>

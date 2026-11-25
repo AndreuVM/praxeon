@@ -285,6 +285,7 @@ class MissionRuntimeMixin(RuntimeHost):
             "prompt_context": prompt_context,
             "image_paths": list(image_paths or []),      # rutas de las imágenes adjuntas; los bytes se leen y limpian al enviarlos, no se guardan aquí
             "agy_tools": list(agy_tools or []),         # grupos de herramientas de agy que el usuario activó y confirmó (la ruta ya los validó)
+            "agy_tools_audit": (metadata or {}).get("agy_tools_audit"),
             "workflow_id": workflow_id,
             # Tiempo máximo (s) que la misión espera una aprobación humana antes de seguir sin vetar la acción
             "approval_timeout_seconds": (metadata or {}).get("approval_timeout_seconds"),
@@ -331,15 +332,29 @@ class MissionRuntimeMixin(RuntimeHost):
                 return True
         return False
 
+    def _active_llms(self) -> dict[str, Any]:
+        store = getattr(self, "_mission_llms", None)
+        if store is None:
+            store = {}
+            self.__dict__.update(_mission_llms=store)
+        return store
+
     def stop_mission(self, session_id: str) -> bool:
-        """Detiene de forma definitiva la ejecución interactiva de una misión."""
+        """Detiene de forma definitiva la ejecución interactiva de una misión y corta el proceso del LLM si está abierto."""
+        llm: Any = None
+        found = False
         with self._lock:
             if session_id in self._running_missions:
                 self._running_missions[session_id]["stopped"] = True
                 if hasattr(self.state_store, "save_mission"):
                     self.state_store.save_mission(self._running_missions[session_id])
-                return True
-        return False
+                found = True
+            llm = self._active_llms().get(session_id)
+        if llm is not None:
+            abort_fn = getattr(llm, "abort", None)
+            if callable(abort_fn):
+                abort_fn()
+        return found
 
     def create_checkpoint(self, session_id: str, label: str | None = None) -> dict[str, Any]:
         """Crea un checkpoint atómico persistente del estado actual de la sesión (delegado en CheckpointCoordinator)."""
@@ -506,10 +521,18 @@ class MissionRuntimeMixin(RuntimeHost):
         )
         return AgentLoop(ctx).run()
 
-    def _announce_agy_tools(self, sid: str, groups: list[str]) -> None:
-        """Deja constancia en el log de eventos de que el usuario activó herramientas de agy (las ejecuta agy sin la política de PRAXEON)."""
+    def _announce_agy_tools(self, sid: str, groups: list[str], audit: dict[str, Any] | None = None) -> None:
+        """Deja constancia en el log de eventos de que el usuario activó herramientas de agy (quién y cuándo confirmó cada fase)."""
         from praxeon import agy_tools
 
+        now_iso = datetime.now(UTC).isoformat()
+        audit_info = dict(audit) if isinstance(audit, dict) else {
+            "actor": "local_operator",
+            "role": "admin",
+            "confirmed_at": now_iso,
+            "config_confirmation": {"actor": "local_operator", "role": "admin", "at": now_iso, "groups": list(groups)},
+            "double_confirmation_required": agy_tools.has_critical(groups),
+        }
         self.event_bus.emit(
             session_id=sid,
             event_type=EventType.AGY_TOOLS_ENABLED,
@@ -518,7 +541,14 @@ class MissionRuntimeMixin(RuntimeHost):
                 "groups": list(groups),
                 "titles": [agy_tools.GROUPS[g].title for g in groups],
                 "risks": {g: agy_tools.GROUPS[g].risk for g in groups},
+                "unblinded": [g for g in groups if agy_tools.GROUPS[g].unblinded],
                 "confirmed": True,
+                "actor": audit_info.get("actor", "local_operator"),
+                "confirmed_at": audit_info.get("confirmed_at", now_iso),
+                "confirmations": {
+                    "config": audit_info.get("config_confirmation"),
+                    **({"launch": audit_info["launch_confirmation"]} if "launch_confirmation" in audit_info else {}),
+                },
                 "message": "Herramientas propias de agy activadas por el usuario: las ejecuta agy sin pasar por la política, el supervisor ni el sandbox de PRAXEON.",
             },
         )
@@ -642,15 +672,18 @@ class MissionRuntimeMixin(RuntimeHost):
                     base_url=base_url,
                     timeout=llm_timeout,
                     agy_tools=mission.get("agy_tools") or None,
+                    workspace_root=mission.get("workspace_root"),
                 )
                 if isinstance(agent_llm, SimulatedAgentLLM):
                     # El proveedor pedido no está disponible (p. ej. sin credenciales) y la fábrica devolvió el simulador:
                     # es un fallo de inicialización, que con fail_closed debe detener la misión en vez de simular
                     raise RuntimeError(f"proveedor '{provider_name}' no disponible (sin credenciales válidas o sin servidor)")
                 use_real_llm = True
+                with self._lock:
+                    self._active_llms()[sid] = agent_llm
                 logger.info("Misión inicializada con LLM real: %s (%s)", agent_llm.provider_name, agent_llm.model_name)
                 if mission.get("agy_tools"):
-                    self._announce_agy_tools(sid, mission["agy_tools"])
+                    self._announce_agy_tools(sid, mission["agy_tools"], mission.get("agy_tools_audit"))
             except Exception as err:  # noqa: BLE001 - frontera con el proveedor LLM: la política de fallo decide si la misión se detiene o usa el planificador sintético
                 llm_fail_policy = (mission.get("llm_failure_policy") or "synthetic_fallback").lower().strip()
                 if llm_fail_policy == "fail_closed":
@@ -697,6 +730,8 @@ class MissionRuntimeMixin(RuntimeHost):
             try:
                 wf_ok = self._run_workflow_mission(mission, agent_llm if use_real_llm else None, session_mode)
             finally:
+                with self._lock:
+                    self._active_llms().pop(sid, None)
                 end_session = getattr(agent_llm, "end_session", None)
                 if callable(end_session):
                     end_session()
@@ -713,6 +748,8 @@ class MissionRuntimeMixin(RuntimeHost):
                     session_mode=session_mode,
                 )
             finally:
+                with self._lock:
+                    self._active_llms().pop(sid, None)
                 end_session = getattr(agent_llm, "end_session", None)
                 if callable(end_session):
                     end_session()

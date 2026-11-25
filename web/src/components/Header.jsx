@@ -3,7 +3,7 @@ import { AlertTriangle, ChevronDown, Columns2, Plus, Search } from 'lucide-react
 
 /**
  * Cabecera de 46 px (RD-H1…H3): estado de la sesión, objetivo, identificador y, solo cuando ocurre algo
- * excepcional, etiquetas permanentes (Full Access, modo degradado, sin conexión, aprobación pendiente).
+ * excepcional, etiquetas permanentes (Full Access, agy con herramientas propias, modo degradado, sin conexión, aprobación pendiente).
  */
 export default function Header({
   session = {},
@@ -32,6 +32,7 @@ export default function Header({
   const isReady = (session.status || '').toLowerCase() === 'ready';
   const goal = isReady ? 'Nueva conversación' : session.goal || 'Sin objetivo';
   const sessionId = !session.sessionId || session.sessionId === 'ready' ? 'Sesiones' : session.sessionId;
+  const agyEnabled = session.agyToolsEnabled;
 
   let dotClass = 'dot';
   let dotLabel = 'Sesión inactiva';
@@ -82,6 +83,17 @@ export default function Header({
         <span className="chip bad" role="status">
           <AlertTriangle size={11} />
           Sin conexión con el runtime
+        </span>
+      )}
+      {isRunning && agyEnabled && (
+        <span
+          className="chip bad"
+          role="status"
+          title={`Herramientas activadas (${(agyEnabled.titles || agyEnabled.groups || []).join(', ')}): las ejecuta agy sin pasar por la política ni el supervisor de PRAXEON`}
+          style={{ fontWeight: 600 }}
+        >
+          <AlertTriangle size={11} />
+          agy con herramientas propias activadas
         </span>
       )}
       {isFull && (
