@@ -44,6 +44,7 @@ from praxeon.server.runtime_service.agent_loop import (  # noqa: E402,F401
     _missing_path_from_reasons,
     _targets_missing_path,
     build_loop_system_prompt,
+    effective_step_delay,
 )
 
 
@@ -506,7 +507,7 @@ class MissionRuntimeMixin(RuntimeHost):
             agent_llm=agent_llm,
             goal=goal,
             max_steps=max_steps,
-            delay_sec=delay_sec,
+            delay_sec=effective_step_delay(delay_sec, provider_name, agent_llm),
             provider_name=provider_name,
             session_mode=session_mode,
             system_prompt=system_prompt,

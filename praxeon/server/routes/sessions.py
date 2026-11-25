@@ -152,7 +152,7 @@ def run_mission(
             supervisor=req.supervisor or "laya",
             decision_model=req.decision_model,
             max_steps=25 if req.max_steps is None else req.max_steps,
-            step_delay_ms=req.step_delay_ms or 900,
+            step_delay_ms=900 if req.step_delay_ms is None else req.step_delay_ms,
             autonomous=bool(req.autonomous or req.allow_unattended_execution or full_access_authorized),
             allow_unattended_execution=bool(req.autonomous or req.allow_unattended_execution or full_access_authorized),
             llm_failure_policy=req.llm_failure_policy or "synthetic_fallback",

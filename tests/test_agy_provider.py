@@ -126,6 +126,16 @@ def test_the_system_prompt_travels_in_the_first_message_with_a_no_tools_note(fak
         msg = records()[0]["msg"]
         assert msg.startswith("<instrucciones_del_sistema>\nEres un nodo de razonamiento.\n</instrucciones_del_sistema>")
         assert "NO uses ninguna de tus herramientas" in msg and msg.endswith("Comienza")
+        assert "PROHIBIDO usar function calling" in msg
+        assert 'Action: list_dir({"path": "."})' in msg and "\nThought: " in msg
+        # con herramientas activadas (_tools_note), también incluye el few-shot textual de 2 líneas
+        llm_tools = AgyCLILLM(executable=exe, tools=("web_search",))
+        try:
+            with_tools_msg = llm_tools._first_message("Eres un nodo.", "Comienza")
+            assert "PROHIBIDO usar function calling" in with_tools_msg
+            assert 'Action: list_dir({"path": "."})' in with_tools_msg
+        finally:
+            llm_tools.end_session()
         # sin prompt de sistema, la nota de «sin herramientas» sigue yendo
         llm2 = AgyCLILLM(executable=exe)
         try:
@@ -154,18 +164,27 @@ def test_one_process_is_reused_and_only_new_messages_are_sent(fake_agy):
         llm.end_session()
 
 
-def test_history_that_does_not_continue_restarts_the_process(fake_agy):
+def test_mutated_prior_observation_keeps_live_agy_process_while_rewind_restarts_it(fake_agy):
     exe, records = fake_agy
     llm = AgyCLILLM(executable=exe)
     try:
         llm.generate([U("Comienza")], system_prompt="s")
+        session_initial = next(iter(llm._sessions.values()))
+        cid = session_initial.conversation_id
         llm.generate([U("Comienza"), A("a"), U("obs 1")], system_prompt="s")
+        # Mutar una observación anterior mientras len(turns) > session.n_turns NO reinicia el proceso vivo
         out = llm.generate([U("Comienza"), A("a"), U("obs 1 distinta"), A("b"), U("obs 2")], system_prompt="s")
-        assert out == "turno 1"                                        # proceso nuevo
+        assert out == "turno 3"
+        recs = records()
+        assert recs[2]["pid"] == recs[0]["pid"] and recs[2]["msg"] == "obs 2"
+        assert next(iter(llm._sessions.values())).conversation_id == cid
+        # Un retroceso real (len(turns) <= session.n_turns) sí reinicia el proceso
+        rewound = llm.generate([U("Comienza"), A("a"), U("obs 1 reintento")], system_prompt="s")
+        assert rewound == "turno 1"
         recs = records()
         assert recs[-1]["pid"] != recs[0]["pid"]
-        assert "[USER]: obs 1 distinta" in recs[-1]["msg"] and recs[-1]["msg"].endswith("[ASSISTANT]:")
-        assert "<instrucciones_del_sistema>" in recs[-1]["msg"]        # el proceso nuevo vuelve a recibir el sistema
+        assert "[USER]: obs 1 reintento" in recs[-1]["msg"] and recs[-1]["msg"].endswith("[ASSISTANT]:")
+        assert "<instrucciones_del_sistema>" in recs[-1]["msg"]
     finally:
         llm.end_session()
 
@@ -293,9 +312,43 @@ def test_factory_missing_cli_and_defaults(monkeypatch):
     assert isinstance(create_agent_llm(provider="auto"), SimulatedAgentLLM)
 
 
-def test_the_claude_provider_is_unchanged_by_the_shared_session_code():
+def test_the_claude_provider_is_unchanged_by_the_shared_session_code(tmp_path):
     assert ClaudeCLILLM._BINARY == "claude" and ClaudeCLILLM("sonnet", executable="x").provider_name == "claude_cli"
     assert ClaudeCLILLM._first_message(ClaudeCLILLM("sonnet", executable="x"), "sistema", "texto") == "texto"
+
+    # Un aviso efímero (base_content) se entrega al proceso de Claude pero no provoca reinicio en el turno siguiente
+    fake_claude = tmp_path / "fake_claude.py"
+    log = tmp_path / "claude_log.jsonl"
+    fake_claude.write_text(
+        "import json, os, sys\n"
+        "n = 0\n"
+        "for line in sys.stdin:\n"
+        "    n += 1\n"
+        "    msg = json.loads(line)['message']['content']\n"
+        f"    open({str(log)!r}, 'a', encoding='utf-8').write(json.dumps({{'pid': os.getpid(), 'msg': msg}}) + '\\n')\n"
+        "    print(json.dumps({'type': 'result', 'is_error': False, 'result': f'c{n}', 'usage': {}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        exe = tmp_path / "claude.cmd"
+        exe.write_text(f'@echo off\r\n"{sys.executable}" "{fake_claude}" %*\r\n', encoding="utf-8")
+    else:
+        exe = tmp_path / "claude"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_claude}" "$@"\n', encoding="utf-8")
+        exe.chmod(0o755)
+    llm = ClaudeCLILLM("sonnet", executable=str(exe))
+    try:
+        assert llm.generate([U("Comienza")], system_prompt="sys") == "c1"
+        assert llm.generate(
+            [U("Comienza"), A("a1"), {"role": "user", "content": "obs 1\n\n⏳ aviso efímero", "base_content": "obs 1"}],
+            system_prompt="sys",
+        ) == "c2"
+        assert llm.generate([U("Comienza"), A("a1"), U("obs 1"), A("a2"), U("obs 2")], system_prompt="sys") == "c3"
+        recs = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        assert len({r["pid"] for r in recs}) == 1
+        assert "aviso efímero" in recs[1]["msg"] and recs[2]["msg"] == "obs 2"
+    finally:
+        llm.end_session()
 
 
 @pytest.mark.skipif(not shutil.which("agy") or os.environ.get("PRAXEON_TEST_REAL_AGY") != "1",

@@ -277,6 +277,11 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   redacta secretos en `agy.tool_used` y marca con «sin comprobación de rutas/destinos» lo no verificable estáticamente (`UNBLINDED_LIMITS`).
   Muestra el chip «agy con herramientas propias activadas» durante la misión, corta de inmediato el árbol de procesos de `agy` al pulsar *Detener*
   (`AgyCLILLM.abort()`) y corrige en `AgentSession.startMission` el reinicio de `maxSeq` y `finalAnswer` al encadenar misiones en un mismo panel.
+- **agy: reducción de latencia entre turnos (< 100 ms) y continuidad de sesión viva.** `AgyCLILLM._continuation()` reutiliza el proceso vivo
+  enviando `turns[session.n_turns:]` sin reiniciar por mutaciones previas; `NodeBudgetWarningStep` inyecta el aviso en el turno actual mediante
+  `turn_notice`/`base_content` sin mutar `step_records[-1]["observation"]` (protegiendo también `ClaudeCLILLM`); `_AGY_NO_TOOLS_NOTE` y
+  `_tools_note()` añaden un ejemplo few-shot de 2 líneas (`Thought:` + `Action: list_dir({"path": "."})`) que evita bloqueos `PreToolUse`; y
+  `LoopContext` fija `delay_sec = 0.0` para proveedores CLI/locales (`agy`, `claude_cli`, `ollama`, `lmstudio`), respetando además `step_delay_ms=0` en `/v1/sessions/run`.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

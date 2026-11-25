@@ -186,9 +186,28 @@ def test_a_mission_without_tools_behaves_like_fe_014(api, fake_agy, monkeypatch)
     client, _, root = api
     monkeypatch.setenv("FAKE_AGY_CALLS", json.dumps([{"name": "search_web", "args": {"query": "x"}}]))
     monkeypatch.setenv("FAKE_AGY_RESPONSES", json.dumps(['Thought: miro\nAction: list_dir(".")', 'Thought: listo\nAction: finish("hecho")']))
-    res = run(client, root, session_id="agynone")
+    res = run(client, root, session_id="agynone", step_delay_ms=0)
     assert res.status_code == 201, res.text
     events = wait_for(client, "agynone", "session.completed")
     types = {e["type"] for e in events}
     assert not types & {"agy.tools_enabled", "agy.tool_used", "agy.image_generated"}
     assert not (root / ".praxeon" / "generated").exists()
+
+
+def test_run_mission_route_preserves_zero_step_delay_ms(api, monkeypatch):
+    client, service, root = api
+    captured = {}
+    orig = service.start_mission
+
+    def spy(**kw):
+        captured.update(kw)
+        return orig(**kw)
+
+    monkeypatch.setattr(service, "start_mission", spy)
+    res = client.post("/v1/sessions/run", json={
+        "goal": "di hola", "llm_provider": "simulator", "max_steps": 1, "step_delay_ms": 0,
+        "workspace_root": str(root), "session_id": "zero-delay",
+    })
+    assert res.status_code == 201, res.text
+    assert captured["step_delay_ms"] == 0
+    wait_for(client, "zero-delay", "session.completed")

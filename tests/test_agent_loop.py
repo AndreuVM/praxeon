@@ -149,12 +149,39 @@ def test_a_node_that_runs_out_of_steps_hands_over_what_it_did():
 # ------------------------------------------------------------------------------------------------ pasos
 
 
-def test_node_budget_warning_is_appended_to_the_last_observation():
-    ctx = _ctx(trace={"node_id": "n1"}, max_steps=5)
+def test_node_budget_warning_is_added_to_current_turn_without_mutating_observation():
+    captured = []
+
+    class CapturingLLM(LLM):
+        def generate(self, conversation, system_prompt=None):
+            captured.append(conversation)
+            return super().generate(conversation, system_prompt=system_prompt)
+
+    runtime = Runtime()
+    runtime.context_manager = NS(
+        assemble_mission_prompt=lambda **kw: [{"role": "user", "content": "Observación previa"}],
+        record_actual_tokens=lambda **kw: None,
+    )
+    ctx = _ctx(runtime=runtime, llm=CapturingLLM(['Thought: fin\nAction: finish({"summary": "ok"})']), trace={"node_id": "n1"}, max_steps=5)
     ctx.step_idx = 4
     ctx.step_records = [{"observation": "salida"}]
     assert L.NodeBudgetWarningStep().run(ctx) is L.Outcome.CONTINUE
-    assert "te quedan 2 pasos" in ctx.step_records[-1]["observation"]
+    assert ctx.step_records[-1]["observation"] == "salida"
+    assert "te quedan 2 pasos" in ctx.turn_notice
+    assert L.GenerateStep().run(ctx) is L.Outcome.CONTINUE
+    assert "te quedan 2 pasos" in captured[0][-1]["content"]
+    assert captured[0][-1]["base_content"] == "Observación previa"
+
+
+@pytest.mark.parametrize(("provider", "expected"), [
+    ("agy", 0.0),
+    ("claude_cli", 0.0),
+    ("ollama", 0.0),
+    ("groq", 0.9),
+])
+def test_local_and_cli_providers_zero_out_inter_turn_delay(provider, expected):
+    ctx = _ctx(delay_sec=0.9, provider_name=provider)
+    assert ctx.delay_sec == expected
 
 
 def test_generate_opens_the_technical_circuit_breaker_after_three_failures():

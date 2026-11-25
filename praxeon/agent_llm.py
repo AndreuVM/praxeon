@@ -749,6 +749,7 @@ class ClaudeCLILLM(BaseAgentLLM):
             raise RuntimeError(self._NO_IMAGES)
         system_parts = [system_prompt] if system_prompt else []
         turns: list[Any] = []
+        base_users: list[str] = []
         for m in messages:
             text = str(m.get("content", "")).strip()
             if not text:
@@ -757,13 +758,19 @@ class ClaudeCLILLM(BaseAgentLLM):
             if role == "system":
                 system_parts.append(text)
             else:
-                turns.append(("assistant" if role == "assistant" else "user", text))
+                norm_role = "assistant" if role == "assistant" else "user"
+                turns.append((norm_role, text))
+                if norm_role == "user":
+                    base_text = str(m.get("base_content", text)).strip() or text
+                    base_users.append(base_text)
         if not turns:
             turns = [("user", "Comienza.")]
+            base_users = ["Comienza."]
         system = "\n\n".join(system_parts)
 
         with self._lock:
-            key = (system, turns[0])
+            root_turn = ("user", base_users[0]) if turns[0][0] == "user" and base_users else turns[0]
+            key = (system, root_turn)
             session = self._sessions.get(key)
             outgoing: str | None = None
             if session is not None:
@@ -792,7 +799,7 @@ class ClaudeCLILLM(BaseAgentLLM):
                 self._drop(key)
                 raise
             session.n_turns = len(turns)
-            session.users = [t for r, t in turns if r == "user"]
+            session.users = base_users
             return text
 
     def _first_message(self, system: str, text: str) -> str:
@@ -868,9 +875,17 @@ _AGY_SAME_NAMES = (
     "OJO: las acciones del formato de respuesta (run_command, read_file, write_file, list_dir…) NO son tus herramientas nativas aunque se llamen "
     "igual: escríbelas como TEXTO en la línea «Action: …» y PRAXEON las ejecutará. Nunca las invoques como herramienta propia."
 )
+_AGY_TEXT_FORMAT_EXAMPLE = (
+    "\nPROHIBIDO usar function calling (tool_calls nativos) para las acciones de PRAXEON. "
+    "Escribe SIEMPRE las 2 líneas como texto plano exacto, ejemplo:\n"
+    "Thought: Voy a listar el directorio actual para inspeccionar los archivos reales del proyecto.\n"
+    'Action: list_dir({"path": "."})'
+)
 _AGY_NO_TOOLS_NOTE = (
     "Eres un módulo de razonamiento puro: NO uses ninguna de tus herramientas propias (están desactivadas y cualquier intento "
-    "se bloquea). Responde solo con texto, siguiendo exactamente las instrucciones anteriores. " + _AGY_SAME_NAMES
+    "se bloquea). Responde solo con texto, siguiendo exactamente las instrucciones anteriores. "
+    + _AGY_SAME_NAMES
+    + _AGY_TEXT_FORMAT_EXAMPLE
 )
 
 
@@ -916,6 +931,9 @@ class _AgySession(_CliSession):
             return
         if event.get("event") == "init" and isinstance(event.get("conversation_id"), str):
             self.conversation_id = event["conversation_id"]
+            logging.getLogger(__name__).info(
+                "[agy] Sesión iniciada: conversation_id=%s (pid=%s)", self.conversation_id, self.proc.pid
+            )
             return
         step = event.get("step_update")
         if not isinstance(step, dict):
@@ -1066,10 +1084,27 @@ class AgyCLILLM(ClaudeCLILLM):
             session.state_dir = state_dir
             session.agy_home_override = session_agy_home  # type: ignore[attr-defined]
             session.blocked_tools, session.executed_tools, session.notices = [], [], []
+            logging.getLogger(__name__).info(
+                "[agy] Proceso CLI arrancado (_open): pid=%s, modelo=%s, isolate=%s",
+                session.proc.pid, self._model, self._isolate_profile(),
+            )
             return session
         except OSError as exc:
             shutil.rmtree(state_dir, ignore_errors=True)
             raise ConnectionError(f"[agy] No se pudo ejecutar la CLI de agy: {exc}") from exc
+
+    @staticmethod
+    def _continuation(session: _CliSession, turns: list[Any]) -> str | None:
+        """Con sesión viva y más turnos que `session.n_turns`, envía `turns[session.n_turns:]` sin exigir igualdad byte a byte con `session.users`."""
+        known = session.n_turns
+        if not getattr(session, "alive", lambda: True)() or known == 0 or len(turns) <= known:
+            return None
+        rest = turns[known:]
+        if rest and rest[0][0] == "assistant":
+            rest = rest[1:]                   # la respuesta previa del asistente ya está en la memoria de sesión de agy
+        if not rest:
+            return None
+        return "\n\n".join(t if r == "user" else f"[ASSISTANT]: {t}" for r, t in rest)
 
     def _first_message(self, system: str, text: str) -> str:
         head = f"<instrucciones_del_sistema>\n{system}\n</instrucciones_del_sistema>\n\n" if system else ""
@@ -1086,7 +1121,9 @@ class AgyCLILLM(ClaudeCLILLM):
         return (
             "Eres un módulo de razonamiento. Solo tienes activadas estas capacidades: " + names + ". Úsalas solo si la tarea las pide; "
             "cualquier otra herramienta tuya está desactivada y se bloquea. " + ws_hint
-            + "Responde con texto siguiendo exactamente las instrucciones anteriores. " + _AGY_SAME_NAMES
+            + "Responde con texto siguiendo exactamente las instrucciones anteriores. "
+            + _AGY_SAME_NAMES
+            + _AGY_TEXT_FORMAT_EXAMPLE
         )
 
     # ---------------------------------------------------------------------------------------- resultado y actividad
@@ -1138,6 +1175,11 @@ class AgyCLILLM(ClaudeCLILLM):
             logging.getLogger(__name__).warning("[agy] La CLI informó %d aviso(s) de error durante el turno (%s): suele ser el bloqueo de una herramienta propia", len(notices), ", ".join(sorted(set(notices))))
         usage = data.get("usage") or {}
         self._record_usage(usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_tokens"))
+        if isinstance(session, _AgySession) and session.conversation_id:
+            logging.getLogger(__name__).info(
+                "[agy] Turno %d completado en conversation_id=%s (pid=%s)",
+                session.turn, session.conversation_id, session.proc.pid,
+            )
         if self._policy is not None and isinstance(session, _AgySession):
             self._collect_activity(session)
         return str(data.get("response") or "").strip()

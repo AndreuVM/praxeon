@@ -55,6 +55,16 @@ MAX_TECHNICAL_FAILURES = 3   # fallos seguidos del proveedor LLM que abren el co
 FINISH_TOOLS = ("finish", "complete_task", "done", "complete", "task_completed")
 PLACEHOLDER_TOOLS = ("action", "undefined", "none", "null", "step", "")
 SAFE_INSPECTION_COMMAND = "python -c \"print('Paso de inspección segura')\""
+FAST_LOCAL_CLI_PROVIDERS = frozenset({"agy", "antigravity", "claude_cli", "claude-cli", "ollama", "lmstudio"})
+
+
+def effective_step_delay(delay_sec: float, provider_name: str | None, agent_llm: Any = None) -> float:
+    """Sin pausa artificial entre turnos para proveedores CLI/locales (agy, claude_cli, ollama, lmstudio)."""
+    prov = (provider_name or "").strip().lower()
+    llm_prov = str(getattr(agent_llm, "provider_name", "") or "").strip().lower()
+    if prov in FAST_LOCAL_CLI_PROVIDERS or llm_prov in FAST_LOCAL_CLI_PROVIDERS:
+        return 0.0
+    return max(0.0, float(delay_sec))
 
 _MUTATING_TOOLS = ("edit_file", "write_file", "create_file", "apply_patch", "delete_file")
 _MCP_WRITE_HINTS = ("create", "update", "write", "delete", "report", "add", "set", "move", "release", "acquire")
@@ -236,10 +246,13 @@ class LoopContext:
     circuit_breaker_triggered: bool = False
     final_answer: str | None = None
     forced_termination: bool = False
+    last_step_ended_at: float = 0.0
 
     # estado del turno en curso (begin_turn lo reinicia)
     llm_output: str = ""
     llm_ms: float = 0.0
+    gap_ms: float = 0.0
+    turn_notice: str = ""
     tool: str = ""
     args: dict[str, Any] = field(default_factory=dict)
     thought: str = ""
@@ -250,6 +263,7 @@ class LoopContext:
     pending_approval: bool = False
 
     def __post_init__(self) -> None:
+        self.delay_sec = effective_step_delay(self.delay_sec, self.provider_name, self.agent_llm)
         if not self.active_parent_id:
             self.active_parent_id = self.anchor_id
 
@@ -283,7 +297,7 @@ class LoopContext:
     def begin_turn(self) -> None:
         self.step_idx += 1
         self.mission["current_step"] = self.step_idx
-        self.llm_output, self.llm_ms = "", 0.0
+        self.llm_output, self.llm_ms, self.gap_ms, self.turn_notice = "", 0.0, 0.0, ""
         self.tool, self.args, self.thought, self.action_node_id = "", {}, "", ""
         self.resp, self.obs_output = None, ""
         self.executed_successfully = self.pending_approval = False
@@ -337,9 +351,8 @@ class NodeBudgetWarningStep(Step[LoopContext]):
     def run(self, ctx: LoopContext) -> Outcome:
         if ctx.is_node and ctx.max_steps > 0 and ctx.step_records and (ctx.max_steps - ctx.step_idx) in NODE_BUDGET_WARN_AT:
             left = ctx.max_steps - ctx.step_idx + 1
-            last = ctx.step_records[-1]
-            last["observation"] = (
-                f"{last.get('observation') or ''}\n\n⏳ [PRAXEON]: te quedan {left} pasos en este nodo. Si no puedes terminar todo, "
+            ctx.turn_notice = (
+                f"⏳ [PRAXEON]: te quedan {left} pasos en este nodo. Si no puedes terminar todo, "
                 "llama ya a finish con lo hecho y lo que falta; el flujo te devolverá el trabajo pendiente en la siguiente pasada."
             )
         return Outcome.CONTINUE
@@ -386,15 +399,24 @@ class GenerateStep(Step[LoopContext]):
             compress_batch=COMPRESS_BATCH,
             compress=not getattr(llm, "stateful_session", False),
         )
+        if ctx.turn_notice and conversation:
+            last_msg = dict(conversation[-1])
+            base_content = str(last_msg.get("content", ""))
+            last_msg["base_content"] = base_content
+            last_msg["content"] = f"{base_content}\n\n{ctx.turn_notice}" if base_content else ctx.turn_notice
+            conversation = [*conversation[:-1], last_msg]
         try:
             started = time.perf_counter()
+            if ctx.last_step_ended_at > 0:
+                ctx.gap_ms = max(0.0, (started - ctx.last_step_ended_at) * 1000.0)
             if hasattr(llm, "last_usage"):
                 llm.last_usage = None
             ctx.llm_output = llm.generate(conversation, system_prompt=ctx.system_prompt)
             ctx.llm_ms = (time.perf_counter() - started) * 1000.0
+            gap_info = f" (entre turnos {ctx.gap_ms:.0f}ms)" if ctx.step_idx > 1 and ctx.last_step_ended_at > 0 else ""
             logger.info(
-                "LLM %s/%s: %.1fs, prompt ~%d caracteres, respuesta %d caracteres (%s paso %d)",
-                ctx.provider_name, getattr(llm, "model_name", "?"), ctx.llm_ms / 1000.0,
+                "LLM %s/%s: %.1fs%s, prompt ~%d caracteres, respuesta %d caracteres (%s paso %d)",
+                ctx.provider_name, getattr(llm, "model_name", "?"), ctx.llm_ms / 1000.0, gap_info,
                 len(ctx.system_prompt or "") + sum(len(m.get("content", "")) for m in conversation),
                 len(ctx.llm_output), (ctx.trace or {}).get("node_id", "misión"), ctx.step_idx,
             )
@@ -453,6 +475,8 @@ class GenerateStep(Step[LoopContext]):
 
     @staticmethod
     def _on_failure(ctx: LoopContext, gen_err: Exception) -> Outcome:
+        if ctx.mission.get("stopped"):
+            return Outcome.STOP
         ctx.technical_failures += 1
         provider = ctx.provider_name
         logger.warning("Error durante generación con LLM '%s': %s", provider, gen_err)
@@ -1012,7 +1036,9 @@ class AgentLoop:
             ctx.begin_turn()
             if run_turn(self.steps, ctx) is Outcome.STOP:
                 break
-            time.sleep(ctx.delay_sec)
+            ctx.last_step_ended_at = time.perf_counter()
+            if ctx.delay_sec > 0:
+                time.sleep(ctx.delay_sec)
 
         if ctx.final_answer is None and self._node_ran_out_of_steps():
             ctx.final_answer = self._interrupted_node_summary()
