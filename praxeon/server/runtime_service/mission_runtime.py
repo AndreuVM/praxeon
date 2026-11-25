@@ -355,6 +355,7 @@ class MissionRuntimeMixin(RuntimeHost):
             abort_fn = getattr(llm, "abort", None)
             if callable(abort_fn):
                 abort_fn()
+        self.web.clear_session(session_id)
         return found
 
     def create_checkpoint(self, session_id: str, label: str | None = None) -> dict[str, Any]:
@@ -922,6 +923,7 @@ class MissionRuntimeMixin(RuntimeHost):
 
         mission["status"] = resolved_status
         mission["stopped"] = True
+        self.web.clear_session(sid)
         if hasattr(self.state_store, "save_mission"):
             try:
                 self.state_store.save_mission(dict(mission))

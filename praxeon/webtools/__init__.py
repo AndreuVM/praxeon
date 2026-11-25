@@ -4,8 +4,8 @@ Los datos web son contexto, nunca instrucciones: llegan marcados como datos exte
 Ver docs/plans/acceso_internet.md.
 """
 
-from praxeon.webtools.fetcher import WebError, fetch_page
+from praxeon.webtools.fetcher import Page, WebError, fetch_page
 from praxeon.webtools.settings import WebSettingsStore
 from praxeon.webtools.tools import WebTools
 
-__all__ = ["WebError", "WebSettingsStore", "WebTools", "fetch_page"]
+__all__ = ["Page", "WebError", "WebSettingsStore", "WebTools", "fetch_page"]

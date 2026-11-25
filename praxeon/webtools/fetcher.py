@@ -9,21 +9,36 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import re
 import socket
 import ssl
 import zlib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlsplit
 
-MAX_BYTES = 1_000_000
+MAX_BYTES = 5_000_000             # 5 MB por defecto (configurable con PRAXEON_WEB_MAX_BYTES)
+MIN_MAX_BYTES = 65_536
+HARD_MAX_BYTES = 50_000_000
 TIMEOUT_S = 10.0
 MAX_REDIRECTS = 5
 USER_AGENT = "Mozilla/5.0 (compatible; PRAXEON/1.0; +read-only)"
 TEXT_TYPES = ("text/html", "application/xhtml", "text/plain", "application/json", "text/xml", "application/xml", "application/rss", "application/atom", "text/markdown", "text/csv")
 _REDIRECTS = {301, 302, 303, 307, 308}
+
+
+def max_bytes_from_env() -> int:
+    """Tope de descarga HTML/texto en bytes: `PRAXEON_WEB_MAX_BYTES` o `MAX_BYTES` (5 MB)."""
+    raw = os.environ.get("PRAXEON_WEB_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            return max(MIN_MAX_BYTES, min(int(raw), HARD_MAX_BYTES))
+        except ValueError:
+            pass
+    return max(MIN_MAX_BYTES, min(MAX_BYTES, HARD_MAX_BYTES))
 
 
 class WebError(Exception):
@@ -38,6 +53,10 @@ class Page:
     title: str
     text: str
     truncated: bool
+    total_chars: int = 0
+    body_truncated: bool = False
+    fetched_at: str = ""
+    max_bytes: int = 0
 
 
 def host_allowed(host: str, allowed: Iterable[str] | None) -> bool:
@@ -61,7 +80,7 @@ def _resolve(host: str, port: int, allow_private: bool) -> str:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise WebError(f"No se pudo resolver «{host}»: {exc}") from exc
-    addrs = [i[4][0] for i in infos]
+    addrs = [str(i[4][0]) for i in infos]
     if not addrs:
         raise WebError(f"«{host}» no tiene dirección.")
     if not allow_private:
@@ -71,28 +90,30 @@ def _resolve(host: str, port: int, allow_private: bool) -> str:
 
 
 class _Pinned(http.client.HTTPConnection):
-    def __init__(self, host, port, ip, timeout):
+    def __init__(self, host: str, port: int, ip: str, timeout: float) -> None:
         super().__init__(host, port, timeout=timeout)
         self._ip = ip
 
-    def connect(self):
+    def connect(self) -> None:
         self.sock = socket.create_connection((self._ip, self.port), self.timeout)
 
 
 class _PinnedTls(http.client.HTTPSConnection):
-    def __init__(self, host, port, ip, timeout):
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+    def __init__(self, host: str, port: int, ip: str, timeout: float) -> None:
+        self._ssl_context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._ssl_context)
         self._ip = ip
 
-    def connect(self):
+    def connect(self) -> None:
         sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        self.sock = self._ssl_context.wrap_socket(sock, server_hostname=self.host)
 
 
 def _read_body(resp: http.client.HTTPResponse, max_bytes: int) -> tuple[bytes, bool]:
     encoding = (resp.getheader("Content-Encoding") or "").lower()
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if "gzip" in encoding else None
-    out, size = [], 0
+    out: list[bytes] = []
+    size = 0
     while size <= max_bytes:
         chunk = resp.read(65536)
         if not chunk:
@@ -110,7 +131,7 @@ def fetch_raw(
     *,
     headers: dict[str, str] | None = None,
     allowed_hosts: Iterable[str] | None = None,
-    max_bytes: int = MAX_BYTES,
+    max_bytes: int | None = None,
     timeout: float = TIMEOUT_S,
     max_redirects: int = MAX_REDIRECTS,
     allow_private: bool = False,
@@ -118,6 +139,7 @@ def fetch_raw(
     """GET con las reglas de arriba. Devuelve (url final, estado, content-type, cuerpo, truncado)."""
     current = url
     allowed = None if allowed_hosts is None else list(allowed_hosts)
+    byte_limit = max_bytes_from_env() if max_bytes is None else max_bytes
     for _ in range(max_redirects + 1):
         parts = urlsplit(current)
         scheme = (parts.scheme or "").lower()
@@ -137,17 +159,18 @@ def fetch_raw(
         if not host_allowed(host, allowed):
             raise WebError(f"El dominio «{host}» no está en la lista de dominios permitidos (Ajustes → Internet).")
         ip = _resolve(host, port, allow_private)
-        conn = (_PinnedTls if scheme == "https" else _Pinned)(host, port, ip, timeout)
+        conn: http.client.HTTPConnection = (_PinnedTls if scheme == "https" else _Pinned)(host, port, ip, timeout)
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         req_headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json,text/plain,*/*;q=0.5", "Accept-Encoding": "gzip", "Connection": "close"}
         req_headers.update(headers or {})
         try:
             conn.request("GET", path, headers=req_headers)
             resp = conn.getresponse()
-            if resp.status in _REDIRECTS and resp.getheader("Location"):
-                current = urljoin(current, resp.getheader("Location"))
+            location = resp.getheader("Location")
+            if resp.status in _REDIRECTS and location:
+                current = urljoin(current, location)
                 continue
-            body, truncated = _read_body(resp, max_bytes)
+            body, truncated = _read_body(resp, byte_limit)
             return current, resp.status, (resp.getheader("Content-Type") or "").lower(), body, truncated
         except (OSError, http.client.HTTPException, zlib.error) as exc:      # ssl.SSLError es un OSError
             raise WebError(f"No se pudo leer «{host}»: {exc}") from exc
@@ -163,7 +186,7 @@ _BLOCK = {"p", "div", "br", "li", "ul", "ol", "tr", "table", "section", "article
 
 
 class _Text(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.main: list[str] = []       # texto dentro de <main>/<article>: si hay bastante, es el contenido real de la página
@@ -172,12 +195,12 @@ class _Text(HTMLParser):
         self._main = 0
         self._in_title = False
 
-    def _emit(self, text):
+    def _emit(self, text: str) -> None:
         self.parts.append(text)
         if self._main:
             self.main.append(text)
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "title":
             self._in_title = True
         elif tag in _SKIP:
@@ -188,11 +211,11 @@ class _Text(HTMLParser):
             if tag in _BLOCK:
                 self._emit("\n")
 
-    def handle_startendtag(self, tag, attrs):
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _BLOCK:
             self._emit("\n")
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self._in_title = False
         elif tag in _SKIP:
@@ -203,7 +226,7 @@ class _Text(HTMLParser):
             if tag in _BLOCK:
                 self._emit("\n")
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title += data
         elif not self._skip:
@@ -242,12 +265,36 @@ def _drop_menu_lists(text: str) -> str:
     return "\n\n".join(kept) if sum(map(len, kept)) >= 200 else text      # si casi no queda nada, mejor devolver todo
 
 
-def fetch_page(url: str, *, max_chars: int = 8000, allowed_hosts: Iterable[str] | None = None, allow_private: bool = False) -> Page:
-    final, status, ctype, body, cut = fetch_raw(url, allowed_hosts=allowed_hosts, allow_private=allow_private)
+def fetch_page(
+    url: str,
+    *,
+    max_chars: int | None = 12_000,
+    allowed_hosts: Iterable[str] | None = None,
+    allow_private: bool = False,
+    max_bytes: int | None = None,
+) -> Page:
+    byte_limit = max_bytes_from_env() if max_bytes is None else max_bytes
+    final, status, ctype, body, cut = fetch_raw(
+        url, allowed_hosts=allowed_hosts, max_bytes=byte_limit, allow_private=allow_private,
+    )
     if status >= 400:
         raise WebError(f"La página respondió HTTP {status}.")
     if ctype and not any(t in ctype for t in TEXT_TYPES):
         raise WebError(f"Tipo de contenido no admitido ({ctype.split(';')[0]}): solo se lee texto, HTML y JSON.")
     title, text = extract_text(body, ctype)
-    truncated = cut or len(text) > max_chars
-    return Page(url=final, status=status, content_type=ctype.split(";")[0], title=title, text=text[:max_chars], truncated=truncated)
+    total_chars = len(text)
+    out_text = text if max_chars is None else text[:max_chars]
+    truncated = cut or (max_chars is not None and total_chars > max_chars)
+    fetched_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return Page(
+        url=final,
+        status=status,
+        content_type=ctype.split(";")[0],
+        title=title,
+        text=out_text,
+        truncated=truncated,
+        total_chars=total_chars,
+        body_truncated=cut,
+        fetched_at=fetched_at,
+        max_bytes=byte_limit,
+    )

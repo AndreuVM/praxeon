@@ -282,6 +282,12 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   `turn_notice`/`base_content` sin mutar `step_records[-1]["observation"]` (protegiendo también `ClaudeCLILLM`); `_AGY_NO_TOOLS_NOTE` y
   `_tools_note()` añaden un ejemplo few-shot de 2 líneas (`Thought:` + `Action: list_dir({"path": "."})`) que evita bloqueos `PreToolUse`; y
   `LoopContext` fija `delay_sec = 0.0` para proveedores CLI/locales (`agy`, `claude_cli`, `ollama`, `lmstudio`), respetando además `step_delay_ms=0` en `/v1/sessions/run`.
+- **`web_fetch`: lectura de páginas largas por tramos sin recortes silenciosos** (FE-012, nota N-014, RQ-007): añade el parámetro
+  `offset` junto a `max_chars` (por defecto `12 000`, tope `40 000` ajustado a `PRAXEON_LLM_OBSERVATION_CHARS` para evitar re-truncados
+  en `agent_loop`), indica siempre `caracteres X–Y de N` y la llamada exacta con `offset=Y` cuando queda texto (y aviso explícito si la
+  descarga HTTP alcanza el límite de bytes, subido a 5 MB por defecto). Incorpora caché LRU acotada por sesión (URLs y caracteres totales,
+  aislada por `session_id` y descartada al finalizar/detener la misión) para servir tramos siguientes sin volver a descargar ni gastar cupo,
+  revalidando en cada hit el estado y la lista de dominios permitidos; límites configurables mediante `PRAXEON_WEB_*` en `.env.example`.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

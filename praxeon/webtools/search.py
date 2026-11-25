@@ -70,7 +70,7 @@ class _DdgParser(HTMLParser):
         self._href = ""
         self._ad = False
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         a = dict(attrs)
         cls = a.get("class") or ""
         if tag == "div" and "result--ad" in cls:
@@ -80,11 +80,11 @@ class _DdgParser(HTMLParser):
         elif tag in ("a", "div") and "result__snippet" in cls:
             self._field, self._buf = "snippet", []
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self._field:
             self._buf.append(data)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if self._field is None or tag not in ("a", "div"):
             return
         text = " ".join("".join(self._buf).split())
