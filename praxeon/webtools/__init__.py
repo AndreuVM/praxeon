@@ -5,7 +5,8 @@ Ver docs/plans/acceso_internet.md.
 """
 
 from praxeon.webtools.fetcher import Page, WebError, fetch_page
+from praxeon.webtools.pdf import PdfDocument, PdfError, PdfUnavailable
 from praxeon.webtools.settings import WebSettingsStore
 from praxeon.webtools.tools import WebTools
 
-__all__ = ["Page", "WebError", "WebSettingsStore", "WebTools", "fetch_page"]
+__all__ = ["Page", "PdfDocument", "PdfError", "PdfUnavailable", "WebError", "WebSettingsStore", "WebTools", "fetch_page"]

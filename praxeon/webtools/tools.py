@@ -24,6 +24,7 @@ from praxeon.policy.registry import ToolSpec
 from praxeon.policy.sanitizer import DataSanitizer
 from praxeon.runtime.call_context import CALL_CONTEXT
 from praxeon.webtools.fetcher import Page, WebError, fetch_page, host_allowed, max_bytes_from_env
+from praxeon.webtools.pdf import PdfError, format_pages, parse_page_range, pdf_max_pages_per_call_from_env
 from praxeon.webtools.search import BraveSearch, DuckDuckGoSearch, SearchResult
 from praxeon.webtools.settings import WebSettingsStore
 
@@ -321,7 +322,7 @@ class WebTools:
             )
             self._put_cached(sid, req_key, _cache_key(page.url), page)
 
-        total = len(page.text)
+        raw_pages = args.get("pages")
         read_at = page.fetched_at or datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
         cache_note = " (desde caché de sesión)" if from_cache else ""
         head_lines = [
@@ -330,6 +331,17 @@ class WebTools:
         ]
         if page.title:
             head_lines.append(f"Título: {page.title}")
+
+        if page.pages:
+            return self._format_pdf_response(
+                page=page,
+                head_lines=head_lines,
+                raw_pages=raw_pages,
+                offset=offset,
+                max_chars=max_chars,
+            )
+
+        total = len(page.text)
         if total == 0:
             head_lines.append("Tramo: caracteres 0–0 de 0 (página sin texto extraíble)")
             return "\n".join(head_lines)
@@ -358,6 +370,71 @@ class WebTools:
             )
         return body_out
 
+    @staticmethod
+    def _format_pdf_response(
+        *,
+        page: Page,
+        head_lines: list[str],
+        raw_pages: Any,
+        offset: int,
+        max_chars: int,
+    ) -> str:
+        max_pages_per_call = pdf_max_pages_per_call_from_env()
+        extracted_count = len(page.pages)
+        total_pages = page.total_pages or extracted_count
+        try:
+            start_p, end_p, capped = parse_page_range(raw_pages, extracted_count, max_pages_per_call)
+        except PdfError as exc:
+            raise WebError(str(exc)) from exc
+
+        pages_label = f"{start_p}" if start_p == end_p else f"{start_p}–{end_p}"
+        pages_spec = f"{start_p}-{end_p}" if start_p != end_p else str(start_p)
+        trunc_note = f" (extraídas {extracted_count} por tope PRAXEON_WEB_PDF_MAX_TOTAL_PAGES)" if page.pages_truncated else ""
+        head_lines.append(f"Páginas: {pages_label} de {total_pages}{trunc_note}")
+
+        section_text = format_pages(page.pages, start_p, end_p)
+        total = len(section_text)
+        if offset >= total:
+            head_lines.append(f"Tramo: caracteres {total}–{total} de {total}")
+            msg = "\n".join(head_lines) + "\n\n[Ya has alcanzado el final del rango de páginas solicitado; no queda más texto.]"
+            if end_p < extracted_count:
+                next_start = end_p + 1
+                next_end = min(extracted_count, next_start + max_pages_per_call - 1)
+                next_call = json.dumps({"url": page.url, "pages": f"{next_start}-{next_end}"}, ensure_ascii=False)
+                msg += f"\n[Quedan páginas {next_start}–{total_pages} de {total_pages}. Para leerlas llama a: web_fetch({next_call})]"
+            return msg
+
+        end = min(offset + max_chars, total)
+        chunk = section_text[offset:end]
+        head_lines.append(f"Tramo: caracteres {offset}–{end} de {total}")
+        body_out = "\n".join(head_lines) + f"\n\n{chunk}"
+
+        notices: list[str] = []
+        if end < total:
+            remaining = total - end
+            next_call = json.dumps(
+                {"url": page.url, "pages": pages_spec, "offset": end, "max_chars": max_chars},
+                ensure_ascii=False,
+            )
+            notices.append(
+                f"[Quedan {remaining} caracteres en páginas {pages_label} (leídos caracteres {offset}–{end} de {total}). "
+                f"Para seguir llama a: web_fetch({next_call}) (offset={end})]"
+            )
+        if end_p < extracted_count:
+            next_start = end_p + 1
+            next_end = min(extracted_count, next_start + max_pages_per_call - 1)
+            next_pages_call = json.dumps({"url": page.url, "pages": f"{next_start}-{next_end}"}, ensure_ascii=False)
+            cap_note = f" (tope de {max_pages_per_call} páginas por llamada)" if capped else ""
+            notices.append(
+                f"[Quedan páginas {next_start}–{total_pages} de {total_pages}{cap_note}. "
+                f"Para leer las siguientes páginas llama a: web_fetch({next_pages_call})]"
+            )
+        elif page.pages_truncated and end == total:
+            notices.append(
+                f"[Fin de las páginas extraídas ({extracted_count} de {total_pages} por límite PRAXEON_WEB_PDF_MAX_TOTAL_PAGES).]"
+            )
+        return body_out + ("\n\n" + "\n".join(notices) if notices else "")
+
     # ------------------------------------------------------------------ prompt
     def prompt_section(self, allowed: Callable[[str], str | None] | None = None) -> str:
         """Líneas para el prompt: solo si el acceso está activado y la herramienta está permitida al agente."""
@@ -368,8 +445,9 @@ class WebTools:
             lines.append("- web_search(query, max_results=5) -> busca en la web y devuelve títulos, URLs y extractos")
         if not (allowed and allowed("web_fetch")):
             lines.append(
-                f"- web_fetch(url, offset=0, max_chars={self._default_chars()}) -> lee el texto de una página web pública por tramos "
-                "(devuelve «caracteres X–Y de N»; si queda texto, vuelve a llamarla con el offset indicado — se sirve desde la caché de sesión sin volver a descargarla)"
+                f"- web_fetch(url, offset=0, max_chars={self._default_chars()}, pages=None) -> lee páginas web y documentos PDF por tramos "
+                "(devuelve «caracteres X–Y de N» y en PDF admite `pages=\"1-5\"` marcando cada página con `--- página N ---`; "
+                "si queda texto o páginas, vuelve a llamarla con el `offset` o rango indicado — se sirve desde la caché de sesión sin volver a descargarla)"
             )
         if not lines:
             return ""

@@ -20,6 +20,8 @@ from html.parser import HTMLParser
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlsplit
 
+from praxeon.webtools.pdf import PdfError, extract_pdf, format_pages, pdf_max_bytes_from_env, sniff_pdf
+
 MAX_BYTES = 5_000_000             # 5 MB por defecto (configurable con PRAXEON_WEB_MAX_BYTES)
 MIN_MAX_BYTES = 65_536
 HARD_MAX_BYTES = 50_000_000
@@ -57,6 +59,9 @@ class Page:
     body_truncated: bool = False
     fetched_at: str = ""
     max_bytes: int = 0
+    pages: tuple[str, ...] = ()
+    total_pages: int = 0
+    pages_truncated: bool = False
 
 
 def host_allowed(host: str, allowed: Iterable[str] | None) -> bool:
@@ -109,21 +114,42 @@ class _PinnedTls(http.client.HTTPSConnection):
         self.sock = self._ssl_context.wrap_socket(sock, server_hostname=self.host)
 
 
-def _read_body(resp: http.client.HTTPResponse, max_bytes: int) -> tuple[bytes, bool]:
+def _read_body(resp: http.client.HTTPResponse, max_bytes: int, pdf_max_bytes: int | None = None) -> tuple[bytes, bool]:
     encoding = (resp.getheader("Content-Encoding") or "").lower()
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if "gzip" in encoding else None
     out: list[bytes] = []
     size = 0
-    while size <= max_bytes:
-        chunk = resp.read(65536)
-        if not chunk:
-            break
+    limit = max_bytes
+    decided_pdf = pdf_max_bytes is None
+    pending = b""
+
+    while size <= limit:
+        if pending:
+            raw_chunk = pending
+            pending = b""
+        else:
+            raw_chunk = resp.read(65536)
+            if not raw_chunk:
+                break
         if decomp is not None:
-            chunk = decomp.decompress(chunk, max_bytes + 1 - size)
+            # antes de decidir si es PDF, descomprimimos solo un bloque pequeño para no abrir una bomba gzip hasta pdf_max_bytes
+            step_cap = min(65536, max_bytes + 1 - size) if not decided_pdf else (limit + 1 - size)
+            chunk = decomp.decompress(raw_chunk, max(1, step_cap))
+            pending = decomp.unconsumed_tail
+        else:
+            chunk = raw_chunk
+        if not chunk:
+            continue
         out.append(chunk)
         size += len(chunk)
+        if not decided_pdf and pdf_max_bytes is not None:
+            head = b"".join(out)[:1024]
+            if head.lstrip(b"\xef\xbb\xbf \t\r\n") or size >= 1024:
+                if sniff_pdf(head):
+                    limit = pdf_max_bytes
+                decided_pdf = True
     data = b"".join(out)
-    return data[:max_bytes], len(data) > max_bytes
+    return data[:limit], len(data) > limit
 
 
 def fetch_raw(
@@ -132,6 +158,7 @@ def fetch_raw(
     headers: dict[str, str] | None = None,
     allowed_hosts: Iterable[str] | None = None,
     max_bytes: int | None = None,
+    pdf_max_bytes: int | None = None,
     timeout: float = TIMEOUT_S,
     max_redirects: int = MAX_REDIRECTS,
     allow_private: bool = False,
@@ -161,7 +188,12 @@ def fetch_raw(
         ip = _resolve(host, port, allow_private)
         conn: http.client.HTTPConnection = (_PinnedTls if scheme == "https" else _Pinned)(host, port, ip, timeout)
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        req_headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json,text/plain,*/*;q=0.5", "Accept-Encoding": "gzip", "Connection": "close"}
+        req_headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/pdf,application/json,text/plain,*/*;q=0.5",
+            "Accept-Encoding": "gzip",
+            "Connection": "close",
+        }
         req_headers.update(headers or {})
         try:
             conn.request("GET", path, headers=req_headers)
@@ -170,7 +202,7 @@ def fetch_raw(
             if resp.status in _REDIRECTS and location:
                 current = urljoin(current, location)
                 continue
-            body, truncated = _read_body(resp, byte_limit)
+            body, truncated = _read_body(resp, byte_limit, pdf_max_bytes=pdf_max_bytes)
             return current, resp.status, (resp.getheader("Content-Type") or "").lower(), body, truncated
         except (OSError, http.client.HTTPException, zlib.error) as exc:      # ssl.SSLError es un OSError
             raise WebError(f"No se pudo leer «{host}»: {exc}") from exc
@@ -272,20 +304,58 @@ def fetch_page(
     allowed_hosts: Iterable[str] | None = None,
     allow_private: bool = False,
     max_bytes: int | None = None,
+    pdf_max_bytes: int | None = None,
 ) -> Page:
     byte_limit = max_bytes_from_env() if max_bytes is None else max_bytes
+    pdf_limit = pdf_max_bytes_from_env() if pdf_max_bytes is None else pdf_max_bytes
     final, status, ctype, body, cut = fetch_raw(
-        url, allowed_hosts=allowed_hosts, max_bytes=byte_limit, allow_private=allow_private,
+        url,
+        allowed_hosts=allowed_hosts,
+        max_bytes=byte_limit,
+        pdf_max_bytes=pdf_limit,
+        allow_private=allow_private,
     )
     if status >= 400:
         raise WebError(f"La página respondió HTTP {status}.")
+
+    fetched_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    if sniff_pdf(body):
+        if cut:
+            raise WebError(
+                f"El PDF supera el tamaño máximo permitido ({pdf_limit / 1_000_000:.1f} MB, configurable con PRAXEON_WEB_PDF_MAX_BYTES)."
+            )
+        try:
+            doc = extract_pdf(body)
+        except PdfError as exc:
+            raise WebError(str(exc)) from exc
+        full_text = format_pages(doc.pages, 1, len(doc.pages))
+        total_chars = len(full_text)
+        out_text = full_text if max_chars is None else full_text[:max_chars]
+        truncated = doc.pages_truncated or (max_chars is not None and total_chars > max_chars)
+        return Page(
+            url=final,
+            status=status,
+            content_type="application/pdf",
+            title=doc.title,
+            text=out_text,
+            truncated=truncated,
+            total_chars=total_chars,
+            body_truncated=False,
+            fetched_at=fetched_at,
+            max_bytes=pdf_limit,
+            pages=doc.pages,
+            total_pages=doc.total_pages,
+            pages_truncated=doc.pages_truncated,
+        )
+
+    if "application/pdf" in ctype:
+        raise WebError("El archivo declara Content-Type application/pdf pero no es un PDF válido (falta la firma %PDF-).")
     if ctype and not any(t in ctype for t in TEXT_TYPES):
-        raise WebError(f"Tipo de contenido no admitido ({ctype.split(';')[0]}): solo se lee texto, HTML y JSON.")
+        raise WebError(f"Tipo de contenido no admitido ({ctype.split(';')[0]}): solo se lee texto, HTML, JSON y PDF.")
     title, text = extract_text(body, ctype)
     total_chars = len(text)
     out_text = text if max_chars is None else text[:max_chars]
     truncated = cut or (max_chars is not None and total_chars > max_chars)
-    fetched_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     return Page(
         url=final,
         status=status,

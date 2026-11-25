@@ -571,3 +571,280 @@ def test_a_forced_provider_does_not_fall_back(web):
     assert web.run_search("q", 3)[1] == "DuckDuckGo"
     with pytest.raises(ValueError):
         web.settings.update(search_provider="google")
+
+
+# --------------------------------------------------------------------------- PDF (FE-013)
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _make_pdf(pages: list[str], *, title: str | None = None, password: str | None = None, pad_bytes: int = 0) -> bytes:
+    """Construye un PDF ISO 32000 real con fuentes Type1 Helvetica y texto seleccionable en cada página."""
+    import io
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    for text in pages:
+        page = writer.add_blank_page(width=612, height=792)
+        if text:
+            font = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            })
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
+            })
+            lines = [text[i:i + 80] for i in range(0, len(text), 80)]
+            ops = ["BT", "/F1 10 Tf", "50 750 Td", "12 TL"]
+            for idx, line in enumerate(lines):
+                ops.append(f"({_pdf_escape(line)}) Tj" if idx == 0 else f"T* ({_pdf_escape(line)}) Tj")
+            ops.append("ET")
+            stream = DecodedStreamObject()
+            stream.set_data("\n".join(ops).encode("latin-1", "replace"))
+            page[NameObject("/Contents")] = writer._add_object(stream)
+    if title:
+        writer.add_metadata({"/Title": title})
+    if password:
+        writer.encrypt(password)
+    buf = io.BytesIO()
+    writer.write(buf)
+    raw = buf.getvalue()
+    if pad_bytes > len(raw):
+        # comentario PDF válido al final antes de mantener la firma %PDF- al inicio
+        raw = raw + b"\n%" + (b"0" * (pad_bytes - len(raw)))
+    return raw
+
+
+@pytest.fixture(scope="module")
+def pdf_server():
+    pages_12 = [
+        f"Pagina 1 inicio del informe. {'Detalle extenso de investigacion numero uno. ' * 25}",
+        *[f"Contenido exclusivo de la pagina {n} del informe tecnico." for n in range(2, 13)],
+    ]
+    report_pdf = _make_pdf(pages_12, title="Informe Cientifico")
+    encrypted_pdf = _make_pdf(["Secreto protegido"], password="clave-no-adivinable")
+    scanned_pdf = _make_pdf(["", "", ""])
+    corrupt_pdf = b"%PDF-1.7\n1 0 obj\n<< /broken /stream\n%%sin-xref-ni-eof"
+    big_pdf = _make_pdf(["Pagina unica de PDF grande pero valido."], pad_bytes=85_000)
+
+    hits: dict[str, int] = {}
+    lock = threading.Lock()
+
+    class _PdfHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            with lock:
+                hits[path] = hits.get(path, 0) + 1
+            routes: dict[str, tuple[bytes, str]] = {
+                "/report.pdf": (report_pdf, "application/pdf"),
+                "/lying-html": (report_pdf, "text/html; charset=utf-8"),
+                "/lying-bin": (report_pdf, "application/octet-stream"),
+                "/fake-pdf": (b"<html><body>No soy un PDF</body></html>", "application/pdf"),
+                "/encrypted.pdf": (encrypted_pdf, "application/pdf"),
+                "/scanned.pdf": (scanned_pdf, "application/pdf"),
+                "/corrupt.pdf": (corrupt_pdf, "application/pdf"),
+                "/big.pdf": (big_pdf, "application/pdf"),
+            }
+            if path == "/go-pdf":
+                self.send_response(302)
+                self.send_header("Location", "/report.pdf")
+                self.end_headers()
+                return
+            if path not in routes:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body, ctype = routes[path]
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _PdfHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def count(path: str) -> int:
+        with lock:
+            return hits.get(path, 0)
+
+    yield f"http://127.0.0.1:{srv.server_address[1]}", count
+    srv.shutdown()
+
+
+def test_pdf_multipage_reads_by_page_ranges_and_offset_from_session_cache_without_redownloading(web, pdf_server, monkeypatch):
+    from praxeon.webtools import pdf as pdf_mod
+
+    base_url, count = pdf_server
+    extract_calls = 0
+    real_extract = pdf_mod.extract_pdf
+
+    def counting_extract(*a, **kw):
+        nonlocal extract_calls
+        extract_calls += 1
+        return real_extract(*a, **kw)
+
+    monkeypatch.setattr("praxeon.webtools.fetcher.extract_pdf", counting_extract)
+    monkeypatch.setattr("praxeon.webtools.tools.MAX_FETCHES_PER_SESSION", 1)
+    before = count("/report.pdf")
+
+    # 1) Primer tramo con pages="1-4" y max_chars=700 (obliga a usar offset dentro del rango)
+    out1 = _run(web, "web_fetch", {"url": f"{base_url}/report.pdf", "pages": "1-4", "max_chars": 700}, mode="full_access", session="spdf")
+    assert "Título: Informe Cientifico" in out1
+    assert "Páginas: 1–4 de 12" in out1
+    assert "--- página 1 ---" in out1 and "Pagina 1 inicio del informe" in out1
+    assert "offset=700" in out1 and "Quedan páginas 5–12 de 12" in out1
+
+    # 2) Continuar el mismo rango con offset=700 (desde caché de sesión)
+    out2 = _run(web, "web_fetch", {"url": f"{base_url}/report.pdf", "pages": "1-4", "offset": 700, "max_chars": 4000}, mode="full_access", session="spdf")
+    assert "(desde caché de sesión)" in out2 and "--- página 4 ---" in out2 and "pagina 4 del informe tecnico" in out2
+
+    # 3) Pedir siguientes páginas ("5-12") sin volver a descargar ni re-extraer
+    out3 = _run(web, "web_fetch", {"url": f"{base_url}/report.pdf", "pages": "5-12"}, mode="full_access", session="spdf")
+    assert "(desde caché de sesión)" in out3 and "Páginas: 5–12 de 12" in out3
+    assert "--- página 5 ---" in out3 and "--- página 12 ---" in out3 and "pagina 12 del informe tecnico" in out3
+    assert "Quedan páginas" not in out3
+
+    # Exactamente 1 descarga HTTP y 1 extracción en subproceso para todo el documento
+    assert count("/report.pdf") - before == 1
+    assert extract_calls == 1
+
+
+def test_pdf_is_detected_by_byte_signature_even_with_lying_content_type_and_after_redirect(web, pdf_server):
+    base_url, _ = pdf_server
+    for path in ("/lying-html", "/lying-bin", "/go-pdf"):
+        out = _run(web, "web_fetch", {"url": f"{base_url}{path}", "pages": "2"}, mode="full_access", session=f"sig-{path}")
+        assert "Páginas: 2 de 12" in out and "--- página 2 ---" in out and "pagina 2 del informe tecnico" in out
+
+    # Una página HTML que miente con Content-Type application/pdf pero no tiene firma %PDF- se rechaza
+    with pytest.raises(WebError, match="firma %PDF-"):
+        _run(web, "web_fetch", {"url": f"{base_url}/fake-pdf"}, mode="full_access", session="sig-fake")
+
+
+def test_hostile_pdfs_encrypted_scanned_corrupt_and_oversized_return_clear_errors(web, pdf_server, monkeypatch):
+    base_url, _ = pdf_server
+    with pytest.raises(WebError, match="cifrado con contraseña"):
+        _run(web, "web_fetch", {"url": f"{base_url}/encrypted.pdf"}, mode="full_access", session="shost")
+    with pytest.raises(WebError, match="no contiene texto extraíble.*OCR desactivado"):
+        _run(web, "web_fetch", {"url": f"{base_url}/scanned.pdf"}, mode="full_access", session="shost")
+    with pytest.raises(WebError, match="dañado|no válido"):
+        _run(web, "web_fetch", {"url": f"{base_url}/corrupt.pdf"}, mode="full_access", session="shost")
+
+    # PDF de ~85 KB > PRAXEON_WEB_MAX_BYTES (65 KB) sigue funcionando porque usa PRAXEON_WEB_PDF_MAX_BYTES (20 MB)
+    monkeypatch.setenv("PRAXEON_WEB_MAX_BYTES", "65536")
+    out_ok = _run(web, "web_fetch", {"url": f"{base_url}/big.pdf"}, mode="full_access", session="sbig-ok")
+    assert "PDF grande pero valido" in out_ok
+
+    # Pero si supera PRAXEON_WEB_PDF_MAX_BYTES (65 KB), se rechaza con mensaje claro
+    monkeypatch.setenv("PRAXEON_WEB_PDF_MAX_BYTES", "65536")
+    with pytest.raises(WebError, match="supera el tamaño máximo.*PRAXEON_WEB_PDF_MAX_BYTES"):
+        _run(web, "web_fetch", {"url": f"{base_url}/big.pdf"}, mode="full_access", session="sbig-fail")
+
+
+def test_hanging_pdf_extraction_kills_isolated_subprocess_on_timeout(tmp_path, monkeypatch):
+    import os
+    import sys
+    import time
+    from praxeon.webtools import pdf as pdf_mod
+
+    pid_file = tmp_path / "worker.pid"
+    hang_script = (
+        "import os, pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+        "sys.stdin.buffer.read(); "
+        "time.sleep(30)"
+    )
+    monkeypatch.setattr(pdf_mod, "_worker_command", lambda *a: [sys.executable, "-c", hang_script, str(pid_file)])
+    sample = _make_pdf(["hola"])
+
+    started = time.perf_counter()
+    with pytest.raises(pdf_mod.PdfError, match="tiempo máximo"):
+        pdf_mod.extract_pdf(sample, timeout_s=0.4)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 6.0
+
+    # Verificar que el subproceso llegó a arrancar y quedó realmente muerto al saltar el timeout
+    assert pid_file.is_file()
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if sys.platform == "win32":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if handle:
+            try:
+                code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                assert not ok or code.value != STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_pdf_without_pypdf_installed_returns_activation_hint(web, pdf_server, monkeypatch):
+    base_url, _ = pdf_server
+    monkeypatch.setattr("praxeon.webtools.pdf.available", lambda: False)
+    with pytest.raises(WebError, match=r'praxeon\[pdf\]'):
+        _run(web, "web_fetch", {"url": f"{base_url}/report.pdf"}, mode="full_access", session="snodep")
+
+
+def test_pdf_page_cap_validation_and_clean_worker_env(web, pdf_server, monkeypatch):
+    from praxeon.webtools import pdf as pdf_mod
+
+    base_url, _ = pdf_server
+    monkeypatch.setenv("PRAXEON_WEB_PDF_MAX_PAGES_PER_CALL", "3")
+    out = _run(web, "web_fetch", {"url": f"{base_url}/report.pdf", "pages": "1-10"}, mode="full_access", session="scap")
+    assert "Páginas: 1–3 de 12" in out and "tope de 3 páginas por llamada" in out and '"pages": "4-6"' in out
+
+    for bad in ("abc", "0-3", "5-2", "99"):
+        with pytest.raises(WebError):
+            _run(web, "web_fetch", {"url": f"{base_url}/report.pdf", "pages": bad}, mode="full_access", session="scap")
+
+    # El entorno del trabajador PDF nunca hereda claves de API ni tokens
+    monkeypatch.setenv("GEMINI_API_KEY", "secreto-gemini")
+    monkeypatch.setenv("MARQ_TOKEN", "secreto-marq")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "secreto-typesafe")
+    env = pdf_mod._clean_worker_env()
+    for secret in ("GEMINI_API_KEY", "MARQ_TOKEN", "TYPESAFE_API_KEY"):
+        assert secret not in env
+    assert "pages" in web.prompt_section()
+
+
+def test_mission_reads_real_pdf_by_pages_and_clears_cache(runtime, pdf_server, tmp_path):
+    import time
+    from unittest.mock import patch
+
+    from tests.test_full_access_read_approvals import ScriptedLLM
+
+    base_url, count = pdf_server
+    runtime.web._allow_private = True
+    runtime.web.settings.update(allowed_domains=["127.0.0.1"])
+    before = count("/report.pdf")
+    turns = [
+        f'Thought: leo primeras paginas del PDF\nAction: web_fetch({{"url": "{base_url}/report.pdf", "pages": "1-4"}})',
+        f'Thought: leo el resto del PDF\nAction: web_fetch({{"url": "{base_url}/report.pdf", "pages": "5-12"}})',
+        'Thought: ya tengo el informe entero\nAction: finish({"summary": "Informe Cientifico leido completo (12 paginas)"})',
+    ]
+    with patch("praxeon.agent_llm.create_agent_llm", return_value=ScriptedLLM(turns)):
+        runtime.start_mission(
+            goal="lee el informe PDF completo", session_id="web-pdf", llm_provider="scripted", supervisor="mock",
+            workspace_root=str(tmp_path), max_steps=6, step_delay_ms=0, execution_mode="local_restricted",
+            autonomous=True, allow_unattended_execution=True,
+        )
+        deadline = time.time() + 60
+        while time.time() < deadline and not any(e.type.value == "session.completed" for e in runtime.event_bus.get_all_events("web-pdf")):
+            time.sleep(0.1)
+
+    events = runtime.event_bus.get_all_events("web-pdf")
+    assert any(e.type.value == "session.completed" for e in events)
+    assert count("/report.pdf") - before == 1
+    obs = "\n".join(str(e.payload.get("output", "")) for e in events if e.type.value == "observation.recorded")
+    assert "--- página 1 ---" in obs and "--- página 12 ---" in obs and "pagina 12 del informe tecnico" in obs
+    assert "web-pdf" not in runtime.web._cache

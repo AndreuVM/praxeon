@@ -288,6 +288,12 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   descarga HTTP alcanza el límite de bytes, subido a 5 MB por defecto). Incorpora caché LRU acotada por sesión (URLs y caracteres totales,
   aislada por `session_id` y descartada al finalizar/detener la misión) para servir tramos siguientes sin volver a descargar ni gastar cupo,
   revalidando en cada hit el estado y la lista de dominios permitidos; límites configurables mediante `PRAXEON_WEB_*` en `.env.example`.
+- **`web_fetch`: lectura de documentos PDF por páginas en proceso aislado** (FE-013, nota N-014, cierra RQ-007): detecta PDFs por su firma
+  de bytes (`%PDF-`) ignorando cabeceras `Content-Type` engañosas (también tras redirecciones), con dependencia opcional `praxeon[pdf]` (`pypdf`).
+  Extrae el texto en un subproceso aislado (`praxeon/webtools/pdf.py`) con límite de tiempo (`PRAXEON_WEB_PDF_TIMEOUT_S`), memoria
+  (`PRAXEON_WEB_PDF_MEMORY_MB`, `RLIMIT_AS`/Job Object), descarga propia (`PRAXEON_WEB_PDF_MAX_BYTES`, 20 MB) y entorno sin credenciales; sin JS ni OCR.
+  Soporta el parámetro `pages` (p. ej. `"1-5"`), marcas `--- página N ---`, tope de páginas por llamada, combinación con `offset` y caché por sesión
+  de FE-012; mensajes claros ante PDF cifrado, escaneado sin texto, corrupto, sobredimensionado, colgado o sin `pypdf` instalado.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza
