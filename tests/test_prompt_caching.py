@@ -124,7 +124,7 @@ def test_openai_compatible_reports_real_and_cached_tokens(fake_server):
     })})
     llm = OpenAICompatibleLLM(base_url=srv.url, model="m", provider_name="openai")
     assert llm.generate([{"role": "user", "content": "x"}]) == "hola"
-    assert llm.last_usage == {"prompt_tokens": 2000, "output_tokens": 30, "cached_tokens": 1536}
+    assert llm.last_usage == {"prompt_tokens": 2000, "output_tokens": 30, "cached_tokens": 1536, "reasoning_tokens": 0}
 
 
 def test_anthropic_enables_prompt_caching_only_on_the_official_api_and_reports_usage(fake_server):
@@ -138,7 +138,7 @@ def test_anthropic_enables_prompt_caching_only_on_the_official_api_and_reports_u
     llm = AnthropicLLM(api_key="k", base_url=srv.url, prompt_cache=True)
     assert llm.generate([{"role": "user", "content": "x"}], system_prompt="s") == "ok"
     assert srv.requests[0]["body"]["cache_control"] == {"type": "ephemeral"}
-    assert llm.last_usage == {"prompt_tokens": 3212, "output_tokens": 40, "cached_tokens": 3000}
+    assert llm.last_usage == {"prompt_tokens": 3212, "output_tokens": 40, "cached_tokens": 3000, "reasoning_tokens": 0}
 
     srv2 = fake_server({"/v1/messages": (200, {"content": [{"type": "text", "text": "ok"}]})})
     AnthropicLLM(api_key="k", base_url=srv2.url).generate([{"role": "user", "content": "x"}])
@@ -157,7 +157,7 @@ def test_ollama_uses_the_native_api_with_a_fixed_num_ctx(fake_server, monkeypatc
     assert srv.requests[0]["path"] == "/api/chat" and body["stream"] is False
     assert body["options"]["num_ctx"] == 8192 and body["options"]["num_predict"] == 777
     assert body["messages"][0] == {"role": "system", "content": "sys"} and body["keep_alive"]
-    assert llm.last_usage == {"prompt_tokens": 1200, "output_tokens": 20, "cached_tokens": 0}
+    assert llm.last_usage == {"prompt_tokens": 1200, "output_tokens": 20, "cached_tokens": 0, "reasoning_tokens": 0}
 
 
 def test_ollama_context_size_is_configurable_and_a_full_context_is_reported(fake_server, monkeypatch, caplog):

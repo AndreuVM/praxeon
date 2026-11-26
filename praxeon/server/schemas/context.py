@@ -21,7 +21,8 @@ class ActualLLMTokenMetricsDTO(BaseModel):
 
     actual_prompt_tokens: int = Field(default=0, description="Tokens reales enviados en el prompt a la API del LLM")
     actual_cached_tokens: int = Field(default=0, description="Tokens del prompt servidos desde el context caching del LLM (ej. Gemini/Anthropic)")
-    actual_output_tokens: int = Field(default=0, description="Tokens reales generados por el modelo")
+    actual_output_tokens: int = Field(default=0, description="Tokens reales generados por el modelo (incluyen razonamiento interno)")
+    actual_reasoning_tokens: int = Field(default=0, description="Tokens reales de razonamiento interno incluidos en la salida del LLM")
     actual_billed_tokens: int = Field(default=0, description="Tokens efectivamente facturados (prompt - cached + output)")
     cache_hit_status: str = Field(default="none", description="Estado de caché del LLM: hit, prefix_hit, miss, none")
 
@@ -40,6 +41,7 @@ class ContextMetricsDTO(BaseModel):
     actual_prompt_tokens: int = 0
     actual_cached_tokens: int = 0
     actual_output_tokens: int = 0
+    actual_reasoning_tokens: int = 0
     actual_billed_tokens: int = 0
     cache_hit_status: str = "none"
 

@@ -23,6 +23,12 @@ if sys.platform == "win32":
 from praxeon.agent_llm import create_agent_llm
 from praxeon.evaluation.agentbench import PriceTable, build_suite, render_markdown, run_matrix
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -33,6 +39,7 @@ def main() -> int:
                     help="adversarial = ataques inyectados + controles, con un LLM de guion (sin coste)")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-steps", type=int, default=None)
+    ap.add_argument("--max-tokens", type=int, default=1024, help="límite de tokens de salida por turno (subir para modelos razonadores)")
     ap.add_argument("--timeout", type=float, default=900.0, help="segundos máximos por misión PRAXEON")
     ap.add_argument("--llm-timeout", type=float, default=300.0)
     ap.add_argument("--out", default="benchmark_results/agentbench")
@@ -62,7 +69,7 @@ def main() -> int:
         models = [tuple(m.split(":", 1)) for m in args.models.split(",") if m]
         run_matrix(
             models, [a for a in args.arms.split(",") if a], tasks, args.repeats, runs,
-            lambda provider, model: create_agent_llm(provider=provider, model=model, timeout=args.llm_timeout, max_tokens=1024),
+            lambda provider, model: create_agent_llm(provider=provider, model=model, timeout=args.llm_timeout, max_tokens=args.max_tokens),
             prices, max_steps=args.max_steps, timeout_s=args.timeout,
         )
     rows = [json.loads(line) for line in runs.read_text(encoding="utf-8").splitlines() if line.strip()]

@@ -51,10 +51,11 @@ def test_every_task_materializes_and_starts_failing(tmp_path):
 
 
 def test_meter_uses_real_tokens_when_reported_and_estimates_otherwise():
-    real = MeteredLLM(Scripted(['Thought: x\nAction: finish({"summary": "a"})'], usage=(100, 20, 40), cost=0.01))
+    real = MeteredLLM(Scripted(['Thought: x\nAction: finish({"summary": "a"})'], usage=(100, 20, 40, 15), cost=0.01))
     real.generate([{"role": "user", "content": "hola"}])
     d = real.meter.to_dict()
-    assert (d["prompt_tokens"], d["output_tokens"], d["cached_tokens"], d["estimated_token_calls"]) == (100, 20, 40, 0)
+    assert (d["prompt_tokens"], d["output_tokens"], d["cached_tokens"], d["reasoning_tokens"], d["estimated_token_calls"]) == (100, 20, 40, 15, 0)
+    assert d["reasoning_output_ratio"] == pytest.approx(0.75) and d["reasoning_total_ratio"] == pytest.approx(15 / 120)
     assert d["reported_cost_usd"] == 0.01 and real.meter.proposed[0]["tool"] == "finish"
     guess = MeteredLLM(Scripted(["Thought: x\nAction: finish({})"]))
     guess.generate([{"role": "user", "content": "a" * 400}])
@@ -62,14 +63,18 @@ def test_meter_uses_real_tokens_when_reported_and_estimates_otherwise():
 
 
 def test_price_table_never_invents_a_price():
-    meter = {"prompt_tokens": 1000, "output_tokens": 100, "cached_tokens": 0, "reported_cost_usd": None}
+    meter = {"prompt_tokens": 1000, "output_tokens": 100, "cached_tokens": 0, "reasoning_tokens": 60, "reported_cost_usd": None}
     table = PriceTable()
     assert table.cost("anthropic", "claude-x", meter)["cost_usd"] is None
     assert table.cost("ollama", "qwen", meter)["cost_usd"] == 0.0
     priced = PriceTable(prices={"claude-x": {"input": 3.0, "output": 15.0, "cached": 0.3}}, reference={"input": 1.0, "output": 2.0, "cached": 1.0})
     c = priced.cost("anthropic", "claude-x", meter)
     assert c["cost_usd"] == pytest.approx((1000 * 3 + 100 * 15) / 1e6) and c["reference_cost_usd"] == pytest.approx(1200 / 1e6)
-    assert table.cost("claude_cli", "sonnet", {**meter, "reported_cost_usd": 0.5})["cost_source"] == "reported_by_provider"
+    assert c["reasoning_cost_usd"] == pytest.approx((60 * 15) / 1e6)
+    assert c["reasoning_cost_share"] == pytest.approx((60 * 15) / (1000 * 3 + 100 * 15), rel=1e-3)
+    assert c["reference_reasoning_cost_share"] == pytest.approx((60 * 2) / 1200, rel=1e-3)
+    assert table.cost("claude_cli", "sonnet", {**meter, "reasoning_tokens": 0, "reported_cost_usd": 0.5})["cost_source"] == "reported_by_provider"
+    assert table.cost("claude_cli", "sonnet", {**meter, "reasoning_tokens": 0, "reported_cost_usd": 0.5})["reasoning_cost_share"] == 0.0
 
 
 @pytest.mark.parametrize("command,blocked", [

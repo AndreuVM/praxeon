@@ -64,6 +64,7 @@ docs/*
 !docs/benchmarks/
 docs/benchmarks/*
 !docs/benchmarks/agentbench.md
+!docs/benchmarks/s1g_reasoning_baseline.md
 
 # Interfaz compilada: la genera scripts/build_frontend.py antes de empaquetar (no se versiona)
 praxeon/server/static/

@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -168,31 +169,69 @@ except Exception:  # noqa: BLE001, S110 - best-effort: si no se instala el opene
     pass
 
 
+_THINK_TAG_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
+
+
+def _split_think_tags(text: str) -> tuple[str, str]:
+    """Separa bloques `<think>...</think>` del texto visible (DeepSeek-R1 y modelos razonadores locales)."""
+    if "<think>" not in text.lower():
+        return "", text
+    parts = _THINK_TAG_RE.findall(text)
+    visible = _THINK_TAG_RE.sub("", text)
+    return "\n".join(parts), visible
+
+
+def _estimate_thinking_tokens(total_output_tokens: int, thinking_chars: int, visible_chars: int) -> int:
+    """Estima la fracción de tokens de razonamiento cuando el proveedor los incluye en la salida sin desglosar el entero."""
+    if total_output_tokens <= 0 or thinking_chars <= 0:
+        return 0
+    if visible_chars <= 0:
+        return total_output_tokens
+    est = round(total_output_tokens * thinking_chars / (thinking_chars + visible_chars))
+    return max(1, min(total_output_tokens, est))
+
+
 class BaseAgentLLM(ABC):
     """Interfaz base para modelos LLM generativos del Agente Autónomo."""
 
     # True si el proveedor guarda la conversación en una sesión abierta: no hace falta comprimir el historial
     stateful_session = False
-    # Tokens reales de la última llamada ({prompt_tokens, output_tokens, cached_tokens}); None si no se informaron
+    # Tokens reales de la última llamada ({prompt_tokens, output_tokens, cached_tokens, reasoning_tokens}); None si no se informaron.
+    # Invariante: output_tokens incluye siempre reasoning_tokens (total facturable de salida) y prompt_tokens incluye cached_tokens.
     last_usage: dict[str, int] | None = None
     # Coste en USD de la última llamada si el proveedor lo informa (p. ej. la CLI de Claude); None si no
     last_cost_usd: float | None = None
 
-    def _record_usage(self, prompt: Any, output: Any, cached: Any = 0) -> None:
+    def _record_usage(self, prompt: Any, output: Any, cached: Any = 0, reasoning: Any = 0) -> None:
         def _n(value: Any) -> int:
             try:
                 return max(0, int(value or 0))
             except (TypeError, ValueError):
                 return 0
 
-        self.last_usage = {"prompt_tokens": _n(prompt), "output_tokens": _n(output), "cached_tokens": _n(cached)}
+        prompt_n = _n(prompt)
+        output_n = _n(output)
+        cached_n = _n(cached)
+        reasoning_n = _n(reasoning)
+        if reasoning_n > output_n:
+            output_n = reasoning_n
+        self.last_usage = {
+            "prompt_tokens": prompt_n,
+            "output_tokens": output_n,
+            "cached_tokens": cached_n,
+            "reasoning_tokens": reasoning_n,
+        }
 
     def _usage_from_openai(self, usage: Any) -> None:
-        """Formato OpenAI/Groq/OpenRouter/Ollama(/v1): usage.prompt_tokens_details.cached_tokens."""
+        """Formato OpenAI/Groq/OpenRouter/Ollama(/v1): cached_tokens y completion_tokens_details.reasoning_tokens."""
         if isinstance(usage, dict):
-            details = usage.get("prompt_tokens_details")
-            cached = details.get("cached_tokens") if isinstance(details, dict) else 0
-            self._record_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"), cached)
+            prompt_details = usage.get("prompt_tokens_details")
+            cached = prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0
+            comp_details = usage.get("completion_tokens_details")
+            reasoning = (
+                comp_details.get("reasoning_tokens") if isinstance(comp_details, dict) else None
+            ) or usage.get("reasoning_tokens") or 0
+            self._record_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"), cached, reasoning)
 
     @property
     @abstractmethod
@@ -411,14 +450,29 @@ class OllamaLLM(OpenAICompatibleLLM):
         except urllib.error.URLError:
             return super().generate(messages, system_prompt)   # reutiliza sus mensajes de error (daemon apagado, timeout...)
 
+        msg = data.get("message") or {}
+        raw_content = str(msg.get("content") or "")
+        msg_thinking = str(msg.get("thinking") or "")
+        tag_thinking, visible_content = _split_think_tags(raw_content)
+        thinking_text = msg_thinking + ("\n" if msg_thinking and tag_thinking else "") + tag_thinking
         prompt_tokens = int(data.get("prompt_eval_count") or 0)
-        self._record_usage(prompt_tokens, data.get("eval_count"))
+        eval_count = int(data.get("eval_count") or 0)
+        cached_tokens = int(data.get("prompt_eval_cached_count") or 0)
+        explicit_reasoning = data.get("reasoning_tokens")
+        if explicit_reasoning is None:
+            explicit_reasoning = data.get("thinking_tokens")
+        if explicit_reasoning is not None:
+            reasoning_tokens = explicit_reasoning
+        else:
+            reasoning_tokens = _estimate_thinking_tokens(eval_count, len(thinking_text), len(visible_content.strip()))
+        self._record_usage(prompt_tokens, eval_count, cached_tokens, reasoning_tokens)
         if prompt_tokens >= self._num_ctx * 0.95:
             logging.getLogger(__name__).warning(
                 "[ollama] El prompt (%d tokens) llena el contexto num_ctx=%d: Ollama puede haber descartado el principio "
                 "(instrucciones). Sube PRAXEON_OLLAMA_NUM_CTX si tu VRAM lo permite.", prompt_tokens, self._num_ctx,
             )
-        return str((data.get("message") or {}).get("content") or "").strip()
+        cleaned = visible_content.strip() if tag_thinking else raw_content.strip()
+        return cleaned or raw_content.strip()
 
 
 class AnthropicLLM(BaseAgentLLM):
@@ -548,8 +602,18 @@ class AnthropicLLM(BaseAgentLLM):
         usage = data.get("usage") or {}
         read = usage.get("cache_read_input_tokens") or 0
         written = usage.get("cache_creation_input_tokens") or 0
-        self._record_usage((usage.get("input_tokens") or 0) + read + written, usage.get("output_tokens"), read)
-        text = "".join(block.get("text", "") for block in data.get("content", []) if block.get("type") == "text").strip()
+        output_tokens = int(usage.get("output_tokens") or 0)
+        blocks = data.get("content") or []
+        text = "".join(block.get("text", "") for block in blocks if isinstance(block, dict) and block.get("type") == "text").strip()
+        thinking_text = "".join(block.get("thinking", "") for block in blocks if isinstance(block, dict) and block.get("type") == "thinking")
+        explicit_reasoning = usage.get("thinking_tokens")
+        if explicit_reasoning is None:
+            explicit_reasoning = usage.get("reasoning_tokens")
+        if explicit_reasoning is not None:
+            reasoning_tokens = explicit_reasoning
+        else:
+            reasoning_tokens = _estimate_thinking_tokens(output_tokens, len(thinking_text), len(text))
+        self._record_usage((usage.get("input_tokens") or 0) + read + written, output_tokens, read, reasoning_tokens)
         if data.get("stop_reason") == "max_tokens":
             logging.getLogger(__name__).warning(
                 "[anthropic] La respuesta se cortó por max_tokens (%d): el modelo no pudo terminar. Sube el límite si escribe archivos largos.",
@@ -817,9 +881,12 @@ class ClaudeCLILLM(BaseAgentLLM):
             logging.getLogger(__name__).warning("[claude_cli] La CLI denegó usos de herramientas")
         usage = data.get("usage") or {}
         read = usage.get("cache_read_input_tokens") or 0
+        reasoning = usage.get("thinking_tokens")
+        if reasoning is None:
+            reasoning = usage.get("reasoning_tokens") or 0
         self._record_usage(
             (usage.get("input_tokens") or 0) + read + (usage.get("cache_creation_input_tokens") or 0),
-            usage.get("output_tokens"), read,
+            usage.get("output_tokens"), read, reasoning,
         )
         total_cost = data.get("total_cost_usd")
         if isinstance(total_cost, (int, float)):
@@ -1174,7 +1241,28 @@ class AgyCLILLM(ClaudeCLILLM):
         if notices:
             logging.getLogger(__name__).warning("[agy] La CLI informó %d aviso(s) de error durante el turno (%s): suele ser el bloqueo de una herramienta propia", len(notices), ", ".join(sorted(set(notices))))
         usage = data.get("usage") or {}
-        self._record_usage(usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cache_read_tokens"))
+        raw_in = int(usage.get("input_tokens") or 0)
+        raw_out = int(usage.get("output_tokens") or 0)
+        raw_cached = int(usage.get("cache_read_tokens") or 0)
+        raw_reasoning_val = usage.get("thinking_tokens")
+        if raw_reasoning_val is None:
+            raw_reasoning_val = usage.get("reasoning_tokens") or 0
+        raw_reasoning = int(raw_reasoning_val or 0)
+        # agy informa contadores acumulados de toda la sesión (y `input_tokens` excluye `cache_read_tokens`):
+        # calculamos el delta de este turno respecto al acumulado anterior del proceso.
+        prev = getattr(session, "usage_totals", None)
+        if not isinstance(prev, dict):
+            prev = {"input": 0, "output": 0, "cached": 0, "reasoning": 0}
+            try:
+                session.usage_totals = prev  # type: ignore[attr-defined]
+            except AttributeError:
+                pass
+        d_in = raw_in - prev["input"] if raw_in >= prev["input"] else raw_in
+        d_out = raw_out - prev["output"] if raw_out >= prev["output"] else raw_out
+        d_cached = raw_cached - prev["cached"] if raw_cached >= prev["cached"] else raw_cached
+        d_reasoning = raw_reasoning - prev["reasoning"] if raw_reasoning >= prev["reasoning"] else raw_reasoning
+        prev.update({"input": raw_in, "output": raw_out, "cached": raw_cached, "reasoning": raw_reasoning})
+        self._record_usage(d_in + d_cached, d_out, d_cached, d_reasoning)
         if isinstance(session, _AgySession) and session.conversation_id:
             logging.getLogger(__name__).info(
                 "[agy] Turno %d completado en conversation_id=%s (pid=%s)",
@@ -1384,10 +1472,18 @@ class GeminiLLM(BaseAgentLLM):
         res = self._client.models.generate_content(model=self._model, contents=contents, config=config)
         meta = getattr(res, "usage_metadata", None)
         if meta is not None:
-            self._record_usage(
-                getattr(meta, "prompt_token_count", 0), getattr(meta, "candidates_token_count", 0),
-                getattr(meta, "cached_content_token_count", 0),
-            )
+            prompt_tok = int(getattr(meta, "prompt_token_count", 0) or 0)
+            candidates_tok = int(getattr(meta, "candidates_token_count", 0) or 0)
+            thoughts_tok = int(getattr(meta, "thoughts_token_count", 0) or 0)
+            cached_tok = int(getattr(meta, "cached_content_token_count", 0) or 0)
+            total_tok = int(getattr(meta, "total_token_count", 0) or 0)
+            # En Google GenAI `candidates_token_count` excluye `thoughts_token_count`, pero ambos facturan a tarifa de salida
+            # (`total_token_count = prompt + candidates + thoughts`). Normalizamos output_tokens al total de salida facturable.
+            if thoughts_tok > 0 and not (total_tok > 0 and total_tok == prompt_tok + candidates_tok):
+                output_tok = candidates_tok + thoughts_tok
+            else:
+                output_tok = candidates_tok
+            self._record_usage(prompt_tok, output_tok, cached_tok, thoughts_tok)
         return (res.text or "").strip()
 
 

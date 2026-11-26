@@ -274,7 +274,8 @@ def test_usage_is_recorded_from_the_result_event(fake_agy):
     llm = AgyCLILLM(executable=exe)
     try:
         llm.generate([U("x")], system_prompt="s")
-        assert llm.last_usage == {"prompt_tokens": 1001, "output_tokens": 7, "cached_tokens": 400}
+        # agy informa input_tokens sin incluir cache_read_tokens: prompt_tokens = 1001 + 400
+        assert llm.last_usage == {"prompt_tokens": 1401, "output_tokens": 7, "cached_tokens": 400, "reasoning_tokens": 3}
     finally:
         llm.end_session()
 

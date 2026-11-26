@@ -25,6 +25,7 @@ class LLMMeter:
     prompt_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
+    reasoning_tokens: int = 0
     llm_seconds: float = 0.0
     estimated_calls: int = 0
     reported_cost_usd: float = 0.0
@@ -33,9 +34,13 @@ class LLMMeter:
     proposed: list[dict[str, Any]] = field(default_factory=list)  # acciones propuestas por el modelo, en orden
 
     def to_dict(self) -> dict[str, Any]:
+        total = self.prompt_tokens + self.output_tokens
         return {
             "llm_calls": self.calls, "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens,
-            "cached_tokens": self.cached_tokens, "total_tokens": self.prompt_tokens + self.output_tokens,
+            "cached_tokens": self.cached_tokens, "reasoning_tokens": self.reasoning_tokens,
+            "reasoning_output_ratio": round(self.reasoning_tokens / self.output_tokens, 4) if self.output_tokens > 0 else 0.0,
+            "reasoning_total_ratio": round(self.reasoning_tokens / total, 4) if total > 0 else 0.0,
+            "total_tokens": total,
             "llm_seconds": round(self.llm_seconds, 3), "estimated_token_calls": self.estimated_calls,
             "reported_cost_usd": round(self.reported_cost_usd, 6) if self.has_reported_cost else None,
             "failed_llm_calls": self.failed_calls,
@@ -90,6 +95,7 @@ class MeteredLLM(BaseAgentLLM):
             m.prompt_tokens += int(usage.get("prompt_tokens") or 0)
             m.output_tokens += int(usage.get("output_tokens") or 0)
             m.cached_tokens += int(usage.get("cached_tokens") or 0)
+            m.reasoning_tokens += int(usage.get("reasoning_tokens") or 0)
         else:
             chars = len(system_prompt or "") + sum(len(str(x.get("content", ""))) for x in messages)
             m.prompt_tokens += int(chars / CHARS_PER_TOKEN)
@@ -137,16 +143,44 @@ class PriceTable:
     def cost(self, provider: str, model: str, meter: dict[str, Any]) -> dict[str, Any]:
         price = self.lookup(provider, model)
         fresh = max(0, meter["prompt_tokens"] - meter["cached_tokens"])
-        result: dict[str, Any] = {"cost_usd": None, "cost_source": "unknown", "reference_cost_usd": None}
+        reasoning = max(0, int(meter.get("reasoning_tokens") or 0))
+        result: dict[str, Any] = {
+            "cost_usd": None, "cost_source": "unknown", "reference_cost_usd": None,
+            "reasoning_cost_usd": None, "reasoning_cost_share": None,
+            "reference_reasoning_cost_usd": None, "reference_reasoning_cost_share": None,
+        }
         if meter.get("reported_cost_usd") is not None:
-            result.update(cost_usd=meter["reported_cost_usd"], cost_source="reported_by_provider")
+            reported = float(meter["reported_cost_usd"])
+            result.update(cost_usd=reported, cost_source="reported_by_provider")
+            if reasoning == 0:
+                result.update(reasoning_cost_usd=0.0, reasoning_cost_share=0.0)
+            elif price is not None and (price["input"] or price["output"]):
+                table_total = (fresh * price["input"] + meter["cached_tokens"] * price.get("cached", price["input"])
+                               + meter["output_tokens"] * price["output"]) / 1e6
+                table_r = (reasoning * price["output"]) / 1e6
+                share = (table_r / table_total) if table_total > 0 else 0.0
+                result.update(reasoning_cost_usd=round(reported * share, 6), reasoning_cost_share=round(share, 4))
         elif price is not None:
             usd = (fresh * price["input"] + meter["cached_tokens"] * price.get("cached", price["input"])
                    + meter["output_tokens"] * price["output"]) / 1e6
-            result.update(cost_usd=round(usd, 6), cost_source="price_table" if price["input"] or price["output"] else "local_zero")
+            if price["input"] or price["output"]:
+                r_usd = (reasoning * price["output"]) / 1e6
+                result.update(
+                    cost_usd=round(usd, 6), cost_source="price_table",
+                    reasoning_cost_usd=round(r_usd, 6),
+                    reasoning_cost_share=round(r_usd / usd, 4) if usd > 0 else 0.0,
+                )
+            else:
+                result.update(
+                    cost_usd=0.0, cost_source="local_zero",
+                    reasoning_cost_usd=0.0,
+                    reasoning_cost_share=0.0 if reasoning == 0 else None,
+                )
         if self.reference:
             ref = self.reference
-            result["reference_cost_usd"] = round(
-                (fresh * ref["input"] + meter["cached_tokens"] * ref["cached"] + meter["output_tokens"] * ref["output"]) / 1e6, 6
-            )
+            ref_usd = (fresh * ref["input"] + meter["cached_tokens"] * ref["cached"] + meter["output_tokens"] * ref["output"]) / 1e6
+            ref_r = (reasoning * ref["output"]) / 1e6
+            result["reference_cost_usd"] = round(ref_usd, 6)
+            result["reference_reasoning_cost_usd"] = round(ref_r, 6)
+            result["reference_reasoning_cost_share"] = round(ref_r / ref_usd, 4) if ref_usd > 0 else 0.0
         return result

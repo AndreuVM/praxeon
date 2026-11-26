@@ -75,6 +75,7 @@ class ContextManager:
         self._actual_prompt_tokens = 0
         self._actual_cached_tokens = 0
         self._actual_output_tokens = 0
+        self._actual_reasoning_tokens = 0
         self._cache_hit_status = "none"
         self._fragments_reused = 0
         self._latencies_ms: list[float] = []
@@ -109,11 +110,13 @@ class ContextManager:
         output_tokens: int,
         cached_tokens: int = 0,
         cache_hit_status: str = "none",
+        reasoning_tokens: int = 0,
     ) -> None:
         """Registra tokens reales consumidos y facturados reportados por la API del LLM."""
         self._actual_prompt_tokens += max(0, prompt_tokens)
         self._actual_cached_tokens += max(0, cached_tokens)
         self._actual_output_tokens += max(0, output_tokens)
+        self._actual_reasoning_tokens += max(0, reasoning_tokens)
         if cache_hit_status != "none":
             self._cache_hit_status = cache_hit_status
 
@@ -456,6 +459,7 @@ class ContextManager:
             "actual_prompt_tokens": self._actual_prompt_tokens,
             "actual_cached_tokens": self._actual_cached_tokens,
             "actual_output_tokens": self._actual_output_tokens,
+            "actual_reasoning_tokens": self._actual_reasoning_tokens,
             "actual_billed_tokens": actual_billed,
             "cache_hit_status": self._cache_hit_status,
             # Aliases para compatibilidad con versiones anteriores

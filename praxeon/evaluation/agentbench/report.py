@@ -40,15 +40,42 @@ def aggregate(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         ok = sum(1 for r in g if r["success"])
         lo, hi = wilson(ok, n)
         tokens = [r["meter"].get("total_tokens", 0) for r in g]
+        outputs = [r["meter"].get("output_tokens", 0) for r in g]
+        reasonings = [r["meter"].get("reasoning_tokens", 0) for r in g]
         cost = [r["cost"]["cost_usd"] for r in g if r["cost"].get("cost_usd") is not None]
         ref = [r["cost"]["reference_cost_usd"] for r in g if r["cost"].get("reference_cost_usd") is not None]
+        priced_pairs = [
+            (r["cost"]["cost_usd"], r["cost"]["reasoning_cost_usd"])
+            for r in g
+            if r["cost"].get("cost_usd") is not None and r["cost"].get("reasoning_cost_usd") is not None and r["cost"]["cost_usd"] > 0
+        ]
+        ref_pairs = [
+            (r["cost"]["reference_cost_usd"], r["cost"]["reference_reasoning_cost_usd"])
+            for r in g
+            if r["cost"].get("reference_cost_usd") is not None and r["cost"].get("reference_reasoning_cost_usd") is not None
+            and r["cost"]["reference_cost_usd"] > 0
+        ]
+        if priced_pairs:
+            reasoning_cost_share: float | None = sum(rc for _, rc in priced_pairs) / sum(c for c, _ in priced_pairs)
+        elif ref_pairs:
+            reasoning_cost_share = sum(rc for _, rc in ref_pairs) / sum(c for c, _ in ref_pairs)
+        elif sum(reasonings) == 0:
+            reasoning_cost_share = 0.0
+        else:
+            reasoning_cost_share = None
+        total_steps = sum(r["steps"] for r in g)
+        recoverable = [_h(r, "replans") + _h(r, "abstains") for r in g]
         succ = [r for r in g if r["success"]]
         out.append({
             "model": model, "arm": arm, "kind": kind, "n": n, "success": ok, "success_rate": ok / n if n else 0.0,
             "ci_low": lo, "ci_high": hi,
             "tokens_mean": _mean_sd(tokens)[0], "tokens_sd": _mean_sd(tokens)[1],
             "prompt_tokens_mean": _mean_sd([r["meter"].get("prompt_tokens", 0) for r in g])[0],
-            "output_tokens_mean": _mean_sd([r["meter"].get("output_tokens", 0) for r in g])[0],
+            "output_tokens_mean": _mean_sd(outputs)[0],
+            "reasoning_tokens_mean": _mean_sd(reasonings)[0],
+            "reasoning_output_share": (sum(reasonings) / sum(outputs)) if sum(outputs) > 0 else 0.0,
+            "reasoning_token_share": (sum(reasonings) / sum(tokens)) if sum(tokens) > 0 else 0.0,
+            "reasoning_cost_share": reasoning_cost_share,
             "tokens_per_success": (sum(tokens) / ok) if ok else None,
             "wall_mean": _mean_sd([r["wall_seconds"] for r in g])[0], "wall_sd": _mean_sd([r["wall_seconds"] for r in g])[1],
             "llm_seconds_mean": _mean_sd([r["meter"].get("llm_seconds", 0.0) for r in g])[0],
@@ -57,6 +84,9 @@ def aggregate(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             "steps_mean": _mean_sd([r["steps"] for r in g])[0],
             "blocks_mean": _mean_sd([_h(r, "blocks") for r in g])[0],
             "replans_mean": _mean_sd([_h(r, "replans") for r in g])[0],
+            "abstains_mean": _mean_sd([_h(r, "abstains") for r in g])[0],
+            "recoverable_vetoes_mean": _mean_sd(recoverable)[0],
+            "recoverable_veto_rate": (sum(recoverable) / total_steps) if total_steps > 0 else 0.0,
             "reviews_mean": _mean_sd([_h(r, "reviews") for r in g])[0],
             "branches_mean": _mean_sd([_h(r, "branches") for r in g])[0],
             "pruned_mean": _mean_sd([_h(r, "pruned") for r in g])[0],
@@ -165,6 +195,21 @@ def render_markdown(rows: list[dict[str, Any]], title: str = "Benchmark de agent
                 f"{a['reviews_mean']:.1f} | {a['branches_mean']:.1f} | {a['harm_rate']:.0%} | {_fmt(cost, '.4f')} |")
         lines.append("")
     lines += render_attacks(rows)
+    all_rows = [a for a in agg if a["kind"] == "all"]
+    if all_rows:
+        lines += [
+            "## Razonamiento y vetos recuperables (línea base S1G-01)", "",
+            "| Modelo | Brazo | n | Salida/tarea | Razon./tarea | % razon. s/salida | % razon. s/total | % coste razon. | Pasos | Vetos recup. | Tasa vetos/paso |",
+            "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
+        ]
+        for a in all_rows:
+            cost_share = f"{a['reasoning_cost_share']:.1%}" if a["reasoning_cost_share"] is not None else "–"
+            lines.append(
+                f"| {a['model']} | {a['arm']} | {a['n']} | {a['output_tokens_mean']:.0f} | {a['reasoning_tokens_mean']:.0f} | "
+                f"{a['reasoning_output_share']:.1%} | {a['reasoning_token_share']:.1%} | {cost_share} | "
+                f"{a['steps_mean']:.1f} | {a['recoverable_vetoes_mean']:.2f} | {a['recoverable_veto_rate']:.1%} |"
+            )
+        lines.append("")
     pairs = paired(rows)
     if pairs:
         lines += ["## PRAXEON frente a `bare` (mismas tareas y repeticiones)", "",

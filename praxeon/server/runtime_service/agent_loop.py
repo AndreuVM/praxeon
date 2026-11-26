@@ -462,16 +462,24 @@ class GenerateStep(Step[LoopContext]):
         if not isinstance(usage, dict):
             return
         cached = usage.get("cached_tokens", 0)
+        reasoning = usage.get("reasoning_tokens", 0)
         ctx.runtime.context_manager.record_actual_tokens(
             prompt_tokens=usage.get("prompt_tokens", 0),
             output_tokens=usage.get("output_tokens", 0),
             cached_tokens=cached,
             cache_hit_status="hit" if cached else "miss",
+            reasoning_tokens=reasoning,
         )
-        logger.info(
-            "Tokens reales %s: prompt %d (caché %d), salida %d",
-            ctx.provider_name, usage.get("prompt_tokens", 0), cached, usage.get("output_tokens", 0),
-        )
+        if reasoning:
+            logger.info(
+                "Tokens reales %s: prompt %d (caché %d), salida %d (razonamiento %d)",
+                ctx.provider_name, usage.get("prompt_tokens", 0), cached, usage.get("output_tokens", 0), reasoning,
+            )
+        else:
+            logger.info(
+                "Tokens reales %s: prompt %d (caché %d), salida %d",
+                ctx.provider_name, usage.get("prompt_tokens", 0), cached, usage.get("output_tokens", 0),
+            )
 
     @staticmethod
     def _on_failure(ctx: LoopContext, gen_err: Exception) -> Outcome:

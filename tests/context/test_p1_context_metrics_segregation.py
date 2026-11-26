@@ -91,6 +91,7 @@ def test_context_manager_segregates_estimated_and_actual_tokens():
         output_tokens=120,
         cached_tokens=500,
         cache_hit_status="hit",
+        reasoning_tokens=45,
     )
 
     metrics = manager.get_metrics()
@@ -106,6 +107,7 @@ def test_context_manager_segregates_estimated_and_actual_tokens():
     assert metrics["actual_prompt_tokens"] == 850
     assert metrics["actual_cached_tokens"] == 500
     assert metrics["actual_output_tokens"] == 120
+    assert metrics["actual_reasoning_tokens"] == 45
     assert metrics["actual_billed_tokens"] == 470  # (850 - 500) + 120
     assert metrics["cache_hit_status"] == "hit"
 

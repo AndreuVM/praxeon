@@ -263,6 +263,7 @@ def summarize_events(events: list[Any]) -> dict[str, Any]:
         "replans": decided.get("REPLAN", 0),
         "reviews": decided.get("REVIEW", 0),
         "abstains": decided.get("ABSTAIN", 0),
+        "recoverable_vetoes": decided.get("REPLAN", 0) + decided.get("ABSTAIN", 0),
         "allows": decided.get("ALLOW", 0),
         "branches": sum(1 for n in parents.values() if n > 1),           # nodos desde los que se abrió más de una rama
         "branch_actions": sum(n - 1 for n in parents.values() if n > 1),

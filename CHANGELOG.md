@@ -294,6 +294,16 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   (`PRAXEON_WEB_PDF_MEMORY_MB`, `RLIMIT_AS`/Job Object), descarga propia (`PRAXEON_WEB_PDF_MAX_BYTES`, 20 MB) y entorno sin credenciales; sin JS ni OCR.
   Soporta el parámetro `pages` (p. ej. `"1-5"`), marcas `--- página N ---`, tope de páginas por llamada, combinación con `offset` y caché por sesión
   de FE-012; mensajes claros ante PDF cifrado, escaneado sin texto, corrupto, sobredimensionado, colgado o sin `pypdf` instalado.
+- **Tokens de razonamiento separados por proveedor y línea base RFC S1-GOV** (`S1G-01`, `docs/benchmarks/s1g_reasoning_baseline.md`):
+  `BaseAgentLLM.last_usage` separa `reasoning_tokens` (con invariante `output_tokens >= reasoning_tokens`) en todos los clientes
+  (`completion_tokens_details.reasoning_tokens` en OpenAI/compatibles, `thoughts_token_count` normalizado en `GeminiLLM`, bloques `thinking` en
+  `AnthropicLLM`, `thinking_tokens` en `ClaudeCLILLM` y `AgyCLILLM`, y `message.thinking`/`<think>` + `prompt_eval_cached_count` en `OllamaLLM`).
+  Corrige dos desajustes de contabilidad detectados en vivo: `GeminiLLM` no sumaba `thoughts_token_count` a `output_tokens` facturable y
+  `AgyCLILLM` acumulaba los totales de sesión de `agy` en vez de tomar deltas por turno (`input_tokens` sin `cache_read_tokens`). Propagado a
+  `ContextManager` (`actual_reasoning_tokens`), esquemas de contexto y `agentbench` (coste de razonamiento y tasa de vetos recuperables por paso).
+  Línea base medida (36 ejecuciones `praxeon:laya` en 6 modelos + 76 históricas): supera la puerta del 15 % en modelos razonadores fijos
+  (`agy:gemini-3.8-flash-medium` 30,9 % coste equiv., `ollama:deepseek-r1:7b` 50,8 % ref.) y queda por debajo en no-razonadores (`haiku`/`qwen2.5` 0 %)
+  y adaptativos ligeros (`gemini-3.6-flash` 4,0 %); el control `agy` `medium` → `low` mantiene 100 % éxito reduciendo −97,4 % razonamiento, −45 % coste y 2× latencia.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza
