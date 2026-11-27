@@ -1,7 +1,7 @@
 """Esquemas de petición y respuesta para sesiones de supervisión (praxeon/server/schemas/session.py)."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -73,6 +73,10 @@ class RunMissionRequest(BaseModel):
     network_policy: str | None = Field("isolated", description="Política de red ('isolated', 'restricted', 'host')")
     llm_provider: str | None = Field("simulator", description="Proveedor del LLM ('simulator', 'groq', 'ollama', 'gemini', 'openai', 'anthropic', 'claude_cli', 'agy', 'openrouter')")
     llm_model: str | None = Field(None, description="Modelo específico de LLM")
+    reasoning_level: Literal["off", "low", "medium", "high"] | None = Field(
+        None,
+        description="Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)",
+    )
     api_key: str | None = Field(None, description="Clave de API opcional para el proveedor LLM")
     base_url: str | None = Field(None, description="URL base opcional para endpoints locales o personalizados")
     supervisor: str | None = Field("laya", description="Motor de supervisión ('laya', 'typesafe', 'cascade')")

@@ -6,7 +6,7 @@ import ApprovalPopup from './ApprovalPopup';
 import Markdown from './Markdown';
 import { presentAnswer } from '../utils/answerText';
 import { deriveChatState } from '../utils/chatFromEvents';
-import { PROVIDERS, saveChoice, savedChoice } from '../utils/modelCatalog';
+import { PROVIDERS, REASONING_LEVELS, saveChoice, savedChoice } from '../utils/modelCatalog';
 import { Maximize2, Minimize2, Play, Pause, Square, Settings, AlertTriangle, Copy, Check, ArrowDown, Paperclip } from 'lucide-react';
 import useAttachments from './attachments/useAttachments';
 import AttachmentTray from './attachments/AttachmentTray';
@@ -63,6 +63,7 @@ export default function Conversation({
     fullAccessConfirmed: false,
     maxSteps: 25,
     customModel: '',
+    reasoningLevel: '',
     apiKey: '',
     baseUrl: '',
   });
@@ -80,6 +81,7 @@ export default function Conversation({
   const fullAccessConfirmed = effectiveConfig.fullAccessConfirmed;
   const maxSteps = effectiveConfig.maxSteps;
   const customModel = effectiveConfig.customModel;
+  const reasoningLevel = effectiveConfig.reasoningLevel || '';
   const apiKey = effectiveConfig.apiKey;
   const baseUrl = effectiveConfig.baseUrl;
   // Imágenes adjuntas (FE-006): ¿admite el modelo elegido imágenes? ¿saldrían de este equipo?
@@ -384,6 +386,7 @@ export default function Conversation({
       workspace_root: effectiveConfig.workspaceRoot?.trim() || undefined,
       llm_provider: llmProvider,
       llm_model: customModel.trim() || undefined,
+      reasoning_level: reasoningLevel || undefined,
       api_key: apiKey.trim() || undefined,
       base_url: baseUrl.trim() || undefined,
       supervisor: supervisor,
@@ -798,6 +801,22 @@ export default function Conversation({
                 }}
                 disabled={isRunning}
               />
+              <div>
+                <label htmlFor="mc-reasoning-level" style={fieldLabel}>Nivel de razonamiento</label>
+                <select
+                  id="mc-reasoning-level"
+                  aria-label="Nivel de razonamiento"
+                  value={reasoningLevel}
+                  onChange={(e) => updateConfig({ reasoningLevel: e.target.value })}
+                  disabled={isRunning || llmProvider === 'simulator'}
+                  title="Controla el esfuerzo de razonamiento interno en proveedores compatibles (degrada en silencio si el modelo no lo admite)"
+                  style={{ width: '100%' }}
+                >
+                  {REASONING_LEVELS.map((opt) => (
+                    <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              </div>
               <div>
                 <label htmlFor="mc-api-key" style={fieldLabel}>Clave de API o token</label>
                 <input

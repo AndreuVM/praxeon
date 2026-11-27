@@ -20,7 +20,7 @@ import {
 } from '../../services/api';
 import McpToolPicker from '../McpToolPicker';
 import AgentModelSelect from '../AgentModelSelect';
-import { modelsFor } from '../../utils/modelCatalog';
+import { modelsFor, REASONING_LEVELS } from '../../utils/modelCatalog';
 import { notify, confirmDialog } from '../Dialogs';
 import { ViewPage, ViewHeader, Chip, Segmented, SearchField, EmptyState } from '../ui';
 
@@ -63,6 +63,7 @@ export default function AgentsView({
     provider: 'gemini',
     model_name: 'gemini-1.5-pro',
     temperature: 0.2,
+    reasoning_level: '',
     max_risk_level: 'MEDIUM',
     require_human_confirmation: false,
     allowed_tools: '*',
@@ -122,6 +123,7 @@ export default function AgentsView({
       provider: 'gemini',
       model_name: 'gemini-1.5-pro',
       temperature: 0.2,
+      reasoning_level: '',
       max_risk_level: 'MEDIUM',
       require_human_confirmation: false,
       allowed_tools: '*',
@@ -144,6 +146,7 @@ export default function AgentsView({
       provider: agent.model?.provider || 'gemini',
       model_name: agent.model?.model_name || 'gemini-1.5-pro',
       temperature: agent.model?.temperature ?? 0.2,
+      reasoning_level: agent.model?.reasoning_level || '',
       max_risk_level: String(agent.risk_profile?.max_risk_level || 'MEDIUM').toUpperCase(),
       require_human_confirmation: Boolean(agent.risk_profile?.require_human_confirmation),
       allowed_tools: (agent.allowed_tools || []).join(', '),
@@ -166,6 +169,7 @@ export default function AgentsView({
       provider: agent.model?.provider || 'gemini',
       model_name: agent.model?.model_name || 'gemini-1.5-pro',
       temperature: agent.model?.temperature ?? 0.2,
+      reasoning_level: agent.model?.reasoning_level || '',
       max_risk_level: String(agent.risk_profile?.max_risk_level || 'MEDIUM').toUpperCase(),
       require_human_confirmation: Boolean(agent.risk_profile?.require_human_confirmation),
       allowed_tools: (agent.allowed_tools || []).join(', '),
@@ -212,6 +216,7 @@ export default function AgentsView({
           provider: formData.provider,
           model_name: formData.model_name,
           temperature: parseFloat(formData.temperature) || 0.2,
+          reasoning_level: formData.reasoning_level || null,
         },
         risk_profile: {
           max_risk_level: formData.max_risk_level,
@@ -257,6 +262,7 @@ export default function AgentsView({
           provider: formData.provider,
           model_name: formData.model_name,
           temperature: parseFloat(formData.temperature) || 0.2,
+          reasoning_level: formData.reasoning_level || null,
         },
         risk_profile: {
           max_risk_level: formData.max_risk_level,
@@ -295,6 +301,7 @@ export default function AgentsView({
           provider: formData.provider,
           model_name: formData.model_name,
           temperature: parseFloat(formData.temperature) || 0.2,
+          reasoning_level: formData.reasoning_level || null,
         },
         risk_profile: {
           max_risk_level: formData.max_risk_level,
@@ -488,6 +495,7 @@ export default function AgentsView({
                 </span>
                 <span style={{ fontSize: 'var(--fs-secondary)', color: 'var(--muted)', marginTop: '2px', display: 'block' }}>
                   Temperatura: {selectedAgent.model?.temperature ?? 0.2} · Tokens máx.: {selectedAgent.model?.max_output_tokens ?? 4096}
+                  {selectedAgent.model?.reasoning_level ? ` · Razonamiento: ${selectedAgent.model.reasoning_level}` : ''}
                 </span>
               </div>
               <div style={{ border: '1px solid var(--line)', borderRadius: 'var(--r-ui)', padding: '10px 12px' }}>
@@ -712,7 +720,7 @@ export default function AgentsView({
                 />
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
                   <label style={{ fontSize: 'var(--fs-secondary)', color: 'var(--muted)', display: 'block', marginBottom: '4px' }}>
                     Proveedor
@@ -749,6 +757,30 @@ export default function AgentsView({
                     value={formData.model_name}
                     onChange={(model) => setFormData({ ...formData, model_name: model })}
                   />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 'var(--fs-secondary)', color: 'var(--muted)', display: 'block', marginBottom: '4px' }}>
+                    Nivel de razonamiento
+                  </label>
+                  <select
+                    aria-label="Nivel de razonamiento del agente"
+                    value={formData.reasoning_level || ''}
+                    onChange={(e) => setFormData({ ...formData, reasoning_level: e.target.value })}
+                    style={{
+                      width: '100%',
+                      backgroundColor: 'var(--bg)',
+                      border: '1px solid var(--line)',
+                      borderRadius: '9px',
+                      padding: '7px 10px',
+                      fontSize: '12.5px',
+                      color: 'var(--text)',
+                    }}
+                  >
+                    {REASONING_LEVELS.map((opt) => (
+                      <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>

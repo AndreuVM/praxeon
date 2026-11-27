@@ -151,6 +151,7 @@ class MissionRuntimeMixin(RuntimeHost):
         workspace_root: str | None = None,
         llm_provider: str = "simulator",
         llm_model: str | None = None,
+        reasoning_level: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
         supervisor: str = "laya",
@@ -231,9 +232,13 @@ class MissionRuntimeMixin(RuntimeHost):
         effective_ws = workspace_root or get_default_workspace_root()
         unattended = bool(autonomous or allow_unattended_execution)
 
+        from praxeon.agent_llm import normalize_reasoning_level
+        normalized_reasoning = normalize_reasoning_level(reasoning_level)
+
         sess_metadata = {
             "llm_provider": llm_provider,
             "llm_model": llm_model or "default",
+            **({"reasoning_level": normalized_reasoning} if normalized_reasoning else {}),
             "supervisor": supervisor,
             "max_steps": max_steps,
             "execution_mode": execution_mode,
@@ -270,6 +275,7 @@ class MissionRuntimeMixin(RuntimeHost):
             "workspace_root": effective_ws,
             "llm_provider": llm_provider,
             "llm_model": llm_model,
+            "reasoning_level": normalized_reasoning,
             "api_key": api_key,
             "base_url": base_url,
             "supervisor": supervisor,
@@ -570,16 +576,30 @@ class MissionRuntimeMixin(RuntimeHost):
         own_llms: dict[Any, Any] = {}
 
         def llm_for_agent(agent: Any) -> Any:
-            """El agente usa su propio proveedor/modelo si lo personalizó; si no, el que eligió el usuario al lanzar."""
-            if base_llm is None or agent is None or agent.model == ModelConfig():
+            """El agente usa su propio proveedor/modelo o nivel de razonamiento si los personalizó; si no, los de la misión."""
+            if base_llm is None or agent is None:
                 return base_llm
-            key = (agent.model.provider, agent.model.model_name)
+            default_cfg = ModelConfig()
+            custom_model = agent.model.provider != default_cfg.provider or agent.model.model_name != default_cfg.model_name
+            mission_reasoning = mission.get("reasoning_level")
+            agent_reasoning = agent.model.reasoning_level
+            effective_reasoning = agent_reasoning if agent_reasoning is not None else mission_reasoning
+            if not custom_model and effective_reasoning == mission_reasoning:
+                return base_llm
+            target_provider = agent.model.provider if custom_model else (mission.get("llm_provider") or "simulator")
+            target_model = agent.model.model_name if custom_model else mission.get("llm_model")
+            key = (target_provider, target_model, effective_reasoning)
             if key not in own_llms:
                 try:
                     own_llms[key] = llm_mod.create_agent_llm(
-                        provider=agent.model.provider,
-                        model=agent.model.model_name,
+                        provider=target_provider,
+                        model=target_model,
+                        api_key=None if custom_model else mission.get("api_key"),
+                        base_url=None if custom_model else mission.get("base_url"),
                         timeout=float(os.getenv("PRAXEON_LLM_TIMEOUT", "180.0")),
+                        agy_tools=None if custom_model else (mission.get("agy_tools") or None),
+                        workspace_root=mission.get("workspace_root"),
+                        reasoning_level=effective_reasoning,
                     )
                 except Exception as err:  # noqa: BLE001 - frontera con el modelo propio del agente: si no está disponible se usa el modelo de la misión
                     logger.warning(
@@ -675,6 +695,7 @@ class MissionRuntimeMixin(RuntimeHost):
                     timeout=llm_timeout,
                     agy_tools=mission.get("agy_tools") or None,
                     workspace_root=mission.get("workspace_root"),
+                    reasoning_level=mission.get("reasoning_level"),
                 )
                 if isinstance(agent_llm, SimulatedAgentLLM):
                     # El proveedor pedido no está disponible (p. ej. sin credenciales) y la fábrica devolvió el simulador:

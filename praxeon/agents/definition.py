@@ -12,7 +12,7 @@ from datetime import datetime, UTC
 from enum import Enum
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from praxeon.domain.decision_provider import DecisionModelConfig
@@ -51,6 +51,10 @@ class ModelConfig(BaseModel):
     max_output_tokens: int = Field(default=4096, ge=1)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     timeout_seconds: int = Field(default=60, ge=1)
+    reasoning_level: Literal["off", "low", "medium", "high"] | None = Field(
+        default=None,
+        description="Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)",
+    )
 
 
 class RiskProfile(BaseModel):

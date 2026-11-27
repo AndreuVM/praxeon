@@ -170,6 +170,27 @@ except Exception:  # noqa: BLE001, S110 - best-effort: si no se instala el opene
 
 
 _THINK_TAG_RE = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+
+REASONING_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high")
+_OPENAI_REASONING_EFFORT: dict[str, str] = {"off": "none", "low": "low", "medium": "medium", "high": "high"}
+_ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {"low": 1024, "medium": 4096, "high": 10240}
+_GEMINI_THINKING_BUDGETS: dict[str, int] = {"off": 0, "low": 1024, "medium": 4096, "high": 10240}
+_GEMINI_THINKING_LEVELS: dict[str, str] = {"off": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
+
+
+def normalize_reasoning_level(value: str | None) -> str | None:
+    """Normaliza `reasoning_level` a `None` (por defecto del proveedor) o uno de `off|low|medium|high`."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned in ("default", "auto"):
+        return None
+    if cleaned not in REASONING_LEVELS:
+        raise ValueError(
+            f"Nivel de razonamiento inválido: {value!r}. Valores permitidos: {', '.join(REASONING_LEVELS)} (o vacío para usar el valor por defecto)."
+        )
+    return cleaned
 
 
 def _split_think_tags(text: str) -> tuple[str, str]:
@@ -201,6 +222,15 @@ class BaseAgentLLM(ABC):
     last_usage: dict[str, int] | None = None
     # Coste en USD de la última llamada si el proveedor lo informa (p. ej. la CLI de Claude); None si no
     last_cost_usd: float | None = None
+    # Nivel de razonamiento interno configurado (None = valor por defecto del proveedor; off/low/medium/high)
+    _reasoning_level: str | None = None
+
+    @property
+    def reasoning_level(self) -> str | None:
+        return self._reasoning_level
+
+    def set_reasoning_level(self, level: str | None) -> None:
+        self._reasoning_level = normalize_reasoning_level(level)
 
     def _record_usage(self, prompt: Any, output: Any, cached: Any = 0, reasoning: Any = 0) -> None:
         def _n(value: Any) -> int:
@@ -274,6 +304,7 @@ class OpenAICompatibleLLM(BaseAgentLLM):
         timeout: float = 120.0,
         temperature: float = 0.2,
         max_tokens: int = 1024,
+        reasoning_level: str | None = None,
     ) -> None:
         clean_url = base_url.rstrip("/")
         if not clean_url.endswith("/v1"):
@@ -286,6 +317,8 @@ class OpenAICompatibleLLM(BaseAgentLLM):
         self._timeout = timeout
         self._temperature = temperature
         self._max_tokens = max_tokens
+        self._reasoning_level = normalize_reasoning_level(reasoning_level)
+        self._reasoning_unsupported = False
 
     @property
     def provider_name(self) -> str:
@@ -314,13 +347,15 @@ class OpenAICompatibleLLM(BaseAgentLLM):
                 content = vision.openai_content(str(content), images)      # `image_url` con una URL de datos (OpenAI, Groq, OpenRouter…)
             payload_messages.append({"role": role, "content": content})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": payload_messages,
             "temperature": self._temperature,
             "max_tokens": self._max_tokens,
             "stream": False,
         }
+        if self._reasoning_level and not self._reasoning_unsupported:
+            payload["reasoning_effort"] = _OPENAI_REASONING_EFFORT[self._reasoning_level]
 
         headers = {
             "Content-Type": "application/json",
@@ -358,6 +393,25 @@ class OpenAICompatibleLLM(BaseAgentLLM):
                     body = http_err.read().decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001, S110 - best-effort: leer el cuerpo del error HTTP no debe enmascarar el error original
                     pass
+                if (
+                    http_err.code == 400
+                    and "reasoning_effort" in payload
+                    and any(tok in body.lower() for tok in ("reasoning_effort", "reasoning", "unsupported", "unrecognized", "unknown", "extra_forbidden"))
+                ):
+                    logging.getLogger(__name__).info(
+                        "[%s] El modelo '%s' no admite reasoning_effort=%s; degradando en silencio al valor por defecto.",
+                        self._provider_name, self._model, payload["reasoning_effort"],
+                    )
+                    self._reasoning_unsupported = True
+                    payload.pop("reasoning_effort", None)
+                    data = http_client.post_json(ep, payload, headers=headers, timeout=self._timeout)
+                    self._usage_from_openai(data.get("usage"))
+                    choices = data.get("choices", [])
+                    if not choices:
+                        return ""
+                    msg = choices[0].get("message", {})
+                    self._endpoint = ep
+                    return (msg.get("content") or "").strip()
                 if http_err.code == 429:
                     raise RuntimeError(
                         f"[{self._provider_name}] Límite de cuota excedido (HTTP 429) en {ep}. "
@@ -410,6 +464,7 @@ class OllamaLLM(OpenAICompatibleLLM):
         root = self._base_url[:-3] if self._base_url.endswith("/v1") else self._base_url
         self._native_endpoint = f"{root}/api/chat"
         self._use_native = True
+        self._think_mode = "auto"   # "auto" | "bool" | "unsupported"
 
     @property
     def num_ctx(self) -> int:
@@ -428,27 +483,51 @@ class OllamaLLM(OpenAICompatibleLLM):
             if images and msg["role"] == "user":
                 msg["images"] = vision.ollama_images(images)               # Ollama nativo: lista de base64 sin cabecera
             payload_messages.append(msg)
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": payload_messages,
             "stream": False,
             "keep_alive": self._keep_alive,
             "options": {"num_ctx": self._num_ctx, "num_predict": self._max_tokens, "temperature": self._temperature},
         }
-        try:
-            data = http_client.post_json(self._native_endpoint, payload, timeout=self._timeout)
-        except urllib.error.HTTPError as http_err:
-            if http_err.code == 404:   # Ollama muy antiguo, o un servidor que solo habla /v1
-                self._use_native = False
-                return super().generate(messages, system_prompt)
-            detail = ""
+        if self._reasoning_level and self._think_mode != "unsupported":
+            if self._reasoning_level == "off":
+                payload["think"] = False
+            elif self._think_mode == "bool":
+                payload["think"] = True
+            else:
+                payload["think"] = self._reasoning_level
+        while True:
             try:
-                detail = http_err.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001, S110 - best-effort: leer el cuerpo del error HTTP no debe enmascarar el error original
-                pass
-            raise RuntimeError(f"[ollama] Error HTTP {http_err.code} llamando a {self._native_endpoint}: {detail}") from http_err
-        except urllib.error.URLError:
-            return super().generate(messages, system_prompt)   # reutiliza sus mensajes de error (daemon apagado, timeout...)
+                data = http_client.post_json(self._native_endpoint, payload, timeout=self._timeout)
+                break
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 404:   # Ollama muy antiguo, o un servidor que solo habla /v1
+                    self._use_native = False
+                    return super().generate(messages, system_prompt)
+                detail = ""
+                try:
+                    detail = http_err.read().decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001, S110 - best-effort: leer el cuerpo del error HTTP no debe enmascarar el error original
+                    pass
+                low_detail = detail.lower()
+                if http_err.code == 400 and "think" in payload:
+                    if isinstance(payload["think"], str) and "does not support thinking" not in low_detail:
+                        # Modelos como deepseek-r1 solo aceptan think booleano (true/false), no niveles textuales
+                        self._think_mode = "bool"
+                        payload["think"] = True
+                        continue
+                    if "think" in low_detail or "does not support" in low_detail:
+                        logging.getLogger(__name__).info(
+                            "[ollama] El modelo '%s' no admite el parámetro 'think'; degradando en silencio al valor por defecto.",
+                            self._model,
+                        )
+                        self._think_mode = "unsupported"
+                        payload.pop("think", None)
+                        continue
+                raise RuntimeError(f"[ollama] Error HTTP {http_err.code} llamando a {self._native_endpoint}: {detail}") from http_err
+            except urllib.error.URLError:
+                return super().generate(messages, system_prompt)   # reutiliza sus mensajes de error (daemon apagado, timeout...)
 
         msg = data.get("message") or {}
         raw_content = str(msg.get("content") or "")
@@ -492,6 +571,7 @@ class AnthropicLLM(BaseAgentLLM):
         max_retries: int = 2,
         retry_delay: float = 2.0,
         prompt_cache: bool | None = None,
+        reasoning_level: str | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -503,6 +583,8 @@ class AnthropicLLM(BaseAgentLLM):
         self._temperature = temperature
         self._max_retries = max_retries
         self._retry_delay = retry_delay
+        self._reasoning_level = normalize_reasoning_level(reasoning_level)
+        self._thinking_unsupported = False
 
     @property
     def provider_name(self) -> str:
@@ -554,7 +636,17 @@ class AnthropicLLM(BaseAgentLLM):
             payload["system"] = system
         if self._prompt_cache:
             payload["cache_control"] = {"type": "ephemeral"}
-        if self._temperature is not None:
+        thinking_enabled = False
+        if self._reasoning_level and not self._thinking_unsupported:
+            if self._reasoning_level == "off":
+                payload["thinking"] = {"type": "disabled"}
+            else:
+                budget = _ANTHROPIC_THINKING_BUDGETS[self._reasoning_level]
+                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                payload["max_tokens"] = max(self._max_tokens, budget + 1024)
+                thinking_enabled = True
+        # La API de Anthropic prohíbe enviar temperature != 1 cuando extended thinking está habilitado
+        if self._temperature is not None and not thinking_enabled:
             payload["temperature"] = self._temperature
         headers = {
             "Content-Type": "application/json",
@@ -574,6 +666,21 @@ class AnthropicLLM(BaseAgentLLM):
                     detail = http_err.read().decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001, S110 - best-effort: leer el cuerpo del error HTTP no debe enmascarar el error original
                     pass
+                if (
+                    http_err.code == 400
+                    and "thinking" in payload
+                    and any(tok in detail.lower() for tok in ("thinking", "budget_tokens", "unsupported", "not supported"))
+                ):
+                    logging.getLogger(__name__).info(
+                        "[anthropic] El modelo '%s' no admite el parámetro 'thinking'; degradando en silencio al valor por defecto.",
+                        self._model,
+                    )
+                    self._thinking_unsupported = True
+                    payload.pop("thinking", None)
+                    payload["max_tokens"] = self._max_tokens
+                    if self._temperature is not None:
+                        payload["temperature"] = self._temperature
+                    continue
                 if http_err.code in self.RETRY_STATUS and attempt < self._max_retries:
                     attempt += 1
                     try:
@@ -745,10 +852,17 @@ class ClaudeCLILLM(BaseAgentLLM):
     _BINARY = "claude"
     _MISSING = "No se encuentra la CLI 'claude' en el PATH. Instálala e inicia sesión con tu cuenta (ejecuta 'claude' una vez)."
 
-    def __init__(self, model: str = "sonnet", executable: str | None = None, timeout: float = 300.0) -> None:
+    def __init__(
+        self,
+        model: str = "sonnet",
+        executable: str | None = None,
+        timeout: float = 300.0,
+        reasoning_level: str | None = None,
+    ) -> None:
         self._model = model
         self._executable = executable or shutil.which(self._BINARY)
         self._timeout = timeout
+        self._reasoning_level = normalize_reasoning_level(reasoning_level)
         self._sessions: dict[Any, _CliSession] = {}
         self._live_sessions: set[_CliSession] = set()
         self._live_lock = threading.Lock()
@@ -778,6 +892,9 @@ class ClaudeCLILLM(BaseAgentLLM):
             "--tools", "", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
             "--disable-slash-commands", "--model", self._model,
         ]
+        # La CLI de Claude admite --effort (low/medium/high); con 'off' se omite (degradación silenciosa al modo sin thinking)
+        if self._reasoning_level in ("low", "medium", "high"):
+            cmd += ["--effort", self._reasoning_level]
         if system:
             sp_file = Path(workdir) / "system.txt"
             sp_file.write_text(system, encoding="utf-8")
@@ -834,7 +951,7 @@ class ClaudeCLILLM(BaseAgentLLM):
 
         with self._lock:
             root_turn = ("user", base_users[0]) if turns[0][0] == "user" and base_users else turns[0]
-            key = (system, root_turn)
+            key = (system, root_turn, self._reasoning_level)
             session = self._sessions.get(key)
             outgoing: str | None = None
             if session is not None:
@@ -1052,6 +1169,7 @@ class AgyCLILLM(ClaudeCLILLM):
         timeout: float = 300.0,
         tools: tuple[str, ...] | list[str] | None = None,
         workspace_root: str | None = None,
+        reasoning_level: str | None = None,
     ) -> None:
         max_turn_env = os.environ.get("PRAXEON_AGY_MAX_TURN_SECONDS", "").strip()
         if max_turn_env:
@@ -1059,7 +1177,7 @@ class AgyCLILLM(ClaudeCLILLM):
                 timeout = min(timeout, max(5.0, float(max_turn_env)))
             except ValueError:
                 pass
-        super().__init__(model=model, executable=executable, timeout=timeout)
+        super().__init__(model=model, executable=executable, timeout=timeout, reasoning_level=reasoning_level)
         from praxeon import agy_tools
 
         self._tools = tuple(tools or ())
@@ -1100,6 +1218,20 @@ class AgyCLILLM(ClaudeCLILLM):
             },
         }
 
+    @staticmethod
+    def _resolve_model_and_effort(model: str, reasoning_level: str | None) -> tuple[str, str | None]:
+        """Traduce `reasoning_level` al esquema de `agy`: los modelos con sufijo (`-medium`, `-high`…) rechazan `--effort` si
+        no se quita el sufijo. Modelos de nivel único (`gpt-oss-*`, `orchestrator`) degradan en silencio."""
+        if not reasoning_level:
+            return model, None
+        low = model.lower()
+        if low.startswith("gpt-oss-") or "orchestrator" in low:
+            return model, None
+        # agy admite low|medium|high|xhigh|max; 'off' se degrada a 'low' (mínimo disponible en agy)
+        effort = "low" if reasoning_level == "off" else reasoning_level
+        base = _AGY_EFFORT_SUFFIX_RE.sub("", model)
+        return (base or model), effort
+
     def _open(self, system: str) -> _CliSession:
         from praxeon import agy_tools
 
@@ -1139,10 +1271,13 @@ class AgyCLILLM(ClaudeCLILLM):
             (root / ".agents" / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
             settings = root / "praxeon-agy-settings.json"
             settings.write_text(json.dumps(self._build_settings()), encoding="utf-8")
+            eff_model, eff_level = self._resolve_model_and_effort(self._model, self._reasoning_level)
             cmd = [
-                self._executable, "--input-format", "stream-json", "--output-format", "stream-json", "--model", self._model,
+                self._executable, "--input-format", "stream-json", "--output-format", "stream-json", "--model", eff_model,
                 "--settings", str(settings), "--disable-slash-commands", "--sandbox",
             ]
+            if eff_level:
+                cmd += ["--effort", eff_level]
             if use_ws:
                 cmd += ["--add-dir", state_dir]
             cmd.append("-p=")
@@ -1396,9 +1531,11 @@ class AgyCLILLM(ClaudeCLILLM):
 class GeminiLLM(BaseAgentLLM):
     """Cliente para la API de Google GenAI / Gemini."""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.6-flash") -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.6-flash", reasoning_level: str | None = None) -> None:
         self._api_key = api_key
         self._model = model
+        self._reasoning_level = normalize_reasoning_level(reasoning_level)
+        self._thinking_unsupported = False
         try:
             from google import genai
             from google.genai import types
@@ -1418,6 +1555,25 @@ class GeminiLLM(BaseAgentLLM):
     @property
     def model_name(self) -> str:
         return self._model
+
+    def _build_thinking_config(self, types: Any) -> Any | None:
+        """Traduce `reasoning_level` a `google.genai.types.ThinkingConfig` con degradación silenciosa en modelos sin thinking."""
+        level = getattr(self, "_reasoning_level", None)
+        if not level or getattr(self, "_thinking_unsupported", False):
+            return None
+        low = self._model.lower()
+        if any(low.startswith(prefix) for prefix in ("gemma", "gemini-1.", "gemini-2.0")):
+            return None
+        thinking_cfg_cls = getattr(types, "ThinkingConfig", None)
+        if thinking_cfg_cls is None:
+            return None
+        if low.startswith("gemini-2.5"):
+            return thinking_cfg_cls(thinking_budget=_GEMINI_THINKING_BUDGETS[level])
+        thinking_level_enum = getattr(types, "ThinkingLevel", None)
+        level_name = _GEMINI_THINKING_LEVELS[level]
+        if thinking_level_enum is not None and hasattr(thinking_level_enum, level_name):
+            return thinking_cfg_cls(thinking_level=getattr(thinking_level_enum, level_name))
+        return thinking_cfg_cls(thinking_budget=_GEMINI_THINKING_BUDGETS[level])
 
     def generate(self, messages: list[dict[str, Any]], system_prompt: str | None = None) -> str:
         from google.genai import types
@@ -1464,12 +1620,45 @@ class GeminiLLM(BaseAgentLLM):
             contents.insert(0, types.Content(role="user", parts=[types.Part(text="Comienza.")]))
 
         timeout_ms = int(float(os.getenv("PRAXEON_LLM_TIMEOUT", "180")) * 1000)
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt or None,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            http_options=types.HttpOptions(timeout=timeout_ms),
-        )
-        res = self._client.models.generate_content(model=self._model, contents=contents, config=config)
+        thinking_cfg = self._build_thinking_config(types)
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt or None,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+            "http_options": types.HttpOptions(timeout=timeout_ms),
+        }
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
+        config = types.GenerateContentConfig(**config_kwargs)
+        try:
+            res = self._client.models.generate_content(model=self._model, contents=contents, config=config)
+        except Exception as exc:  # noqa: BLE001 - degradación silenciosa si el modelo/API rechaza thinking_config
+            err_low = str(exc).lower()
+            if thinking_cfg is not None and any(tok in err_low for tok in ("thinking", "budget", "not supported", "invalid")):
+                logging.getLogger(__name__).info(
+                    "[gemini] El modelo '%s' no admite thinking_config (%s); degradando en silencio al valor por defecto.",
+                    self._model, self._reasoning_level,
+                )
+                self._thinking_unsupported = True
+                config_kwargs.pop("thinking_config", None)
+                res = self._client.models.generate_content(
+                    model=self._model, contents=contents, config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
+        text = (res.text or "").strip()
+        if not text and thinking_cfg is not None:
+            # Gemini 3 con thinking_level bajo/minimal puede devolver ocasionalmente respuesta vacía (MALFORMED_RESPONSE):
+            # reintentamos una vez sin thinking_config para no devolver texto vacío al bucle del agente.
+            cand0 = (getattr(res, "candidates", None) or [None])[0]
+            logging.getLogger(__name__).warning(
+                "[gemini] Respuesta vacía con reasoning_level=%s (finish_reason=%s); reintentando con configuración por defecto.",
+                self._reasoning_level, getattr(cand0, "finish_reason", None),
+            )
+            config_kwargs.pop("thinking_config", None)
+            res = self._client.models.generate_content(
+                model=self._model, contents=contents, config=types.GenerateContentConfig(**config_kwargs),
+            )
+            text = (res.text or "").strip()
         meta = getattr(res, "usage_metadata", None)
         if meta is not None:
             prompt_tok = int(getattr(meta, "prompt_token_count", 0) or 0)
@@ -1484,14 +1673,15 @@ class GeminiLLM(BaseAgentLLM):
             else:
                 output_tok = candidates_tok
             self._record_usage(prompt_tok, output_tok, cached_tok, thoughts_tok)
-        return (res.text or "").strip()
+        return text
 
 
 class SimulatedAgentLLM(BaseAgentLLM):
     """Simulador determinista de agente para demostraciones offline y tests sin llamadas a API."""
 
-    def __init__(self, model_name: str = "agent-simulator") -> None:
+    def __init__(self, model_name: str = "agent-simulator", reasoning_level: str | None = None) -> None:
         self._model_name = model_name
+        self._reasoning_level = normalize_reasoning_level(reasoning_level)
         self._step_counter = 0
 
     @property
@@ -1602,6 +1792,7 @@ def create_agent_llm(
     max_tokens: int = 1024,
     agy_tools: tuple[str, ...] | list[str] | None = None,
     workspace_root: str | None = None,
+    reasoning_level: str | None = None,
 ) -> BaseAgentLLM:
     """Fábrica universal para inicializar el cliente LLM del Agente Autónomo.
 
@@ -1612,10 +1803,12 @@ def create_agent_llm(
         base_url: URL base personalizada para endpoints OpenAI-compatible.
         timeout: Timeout de conexión y generación en segundos.
         agy_tools: Grupos de herramientas de agy que el usuario activó (solo con el proveedor agy; ver ``praxeon.agy_tools``).
+        reasoning_level: Nivel de razonamiento interno ('off', 'low', 'medium', 'high'; None = valor por defecto del modelo).
 
     Returns:
         Instancia de BaseAgentLLM lista para generar respuestas.
     """
+    norm_reasoning = normalize_reasoning_level(reasoning_level)
     prov_key = (provider or "auto").lower().strip()
 
     # Detección automática inteligente cuando provider es 'auto'
@@ -1642,7 +1835,7 @@ def create_agent_llm(
             prov_key = "openai"
         # 6. Fallback a simulador offline si no hay claves ni servicios locales
         else:
-            return SimulatedAgentLLM(model_name="simulated-agent-v04")
+            return SimulatedAgentLLM(model_name="simulated-agent-v04", reasoning_level=norm_reasoning)
 
     # Proveedor: Groq Cloud
     if prov_key == "groq":
@@ -1670,6 +1863,7 @@ def create_agent_llm(
             provider_name="groq",
             timeout=timeout,
             max_tokens=max_tokens,
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: Ollama Local
@@ -1698,6 +1892,7 @@ def create_agent_llm(
             provider_name="ollama",
             timeout=timeout,
             max_tokens=max_tokens,
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: OpenRouter
@@ -1726,6 +1921,7 @@ def create_agent_llm(
             provider_name="openrouter",
             timeout=timeout,
             max_tokens=max_tokens,
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: LM Studio Local
@@ -1740,6 +1936,7 @@ def create_agent_llm(
             provider_name="lmstudio",
             timeout=timeout,
             max_tokens=max_tokens,
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: OpenAI Oficial o Endpoint Genérico
@@ -1760,6 +1957,7 @@ def create_agent_llm(
             provider_name=prov_key,
             timeout=timeout,
             max_tokens=max_tokens,
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: Google Gemini
@@ -1771,7 +1969,7 @@ def create_agent_llm(
                 "'--provider groq' o '--provider ollama'."
             )
         target_model = model or PROVIDER_PRESETS["gemini"]["default_model"]
-        return GeminiLLM(api_key=key, model=target_model)
+        return GeminiLLM(api_key=key, model=target_model, reasoning_level=norm_reasoning)
 
     # Proveedor: Anthropic Claude (API de pago por tokens; nunca se elige en modo auto para no generar gasto sin avisar)
     elif prov_key == "anthropic":
@@ -1796,11 +1994,16 @@ def create_agent_llm(
             base_url=base_url or preset["base_url"],
             timeout=timeout,
             max_tokens=max(max_tokens, 8192),  # escribir archivos necesita más de los 1024 por defecto
+            reasoning_level=norm_reasoning,
         )
 
     # Proveedor: CLI de Claude (suscripción; nunca se elige en modo auto)
     elif prov_key in ("claude_cli", "claude-cli"):
-        return ClaudeCLILLM(model=model or PROVIDER_PRESETS["claude_cli"]["default_model"], timeout=max(timeout, 300.0))
+        return ClaudeCLILLM(
+            model=model or PROVIDER_PRESETS["claude_cli"]["default_model"],
+            timeout=max(timeout, 300.0),
+            reasoning_level=norm_reasoning,
+        )
 
     # Proveedor: CLI de Antigravity (agy), solo como LLM y con sus herramientas bloqueadas (nunca se elige en modo auto)
     elif prov_key in ("agy", "antigravity"):
@@ -1809,10 +2012,11 @@ def create_agent_llm(
             timeout=max(timeout, 300.0),
             tools=agy_tools,
             workspace_root=workspace_root,
+            reasoning_level=norm_reasoning,
         )
 
     elif prov_key in ("simulator", "simulated"):
-        return SimulatedAgentLLM(model_name=model or "simulated-agent-v04")
+        return SimulatedAgentLLM(model_name=model or "simulated-agent-v04", reasoning_level=norm_reasoning)
 
     else:
         # Si pasan un proveedor desconocido pero con base_url, asumimos OpenAI-compatible

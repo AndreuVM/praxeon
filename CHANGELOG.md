@@ -304,6 +304,16 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   Línea base medida (36 ejecuciones `praxeon:laya` en 6 modelos + 76 históricas): supera la puerta del 15 % en modelos razonadores fijos
   (`agy:gemini-3.8-flash-medium` 30,9 % coste equiv., `ollama:deepseek-r1:7b` 50,8 % ref.) y queda por debajo en no-razonadores (`haiku`/`qwen2.5` 0 %)
   y adaptativos ligeros (`gemini-3.6-flash` 4,0 %); el control `agy` `medium` → `low` mantiene 100 % éxito reduciendo −97,4 % razonamiento, −45 % coste y 2× latencia.
+- **Nivel de razonamiento configurable (`off`/`low`/`medium`/`high`) por misión y por agente de workflow** (`S1G-02`):
+  `reasoning_level` se configura en `RunMissionRequest`, en `ModelConfig` de cada agente (`AgentDefinition`, con herencia desde la misión o
+  sobreescritura por nodo en `_run_workflow_mission`), en `scripts/run_agent_benchmark.py --reasoning-level` y en la interfaz web
+  (`Conversation.jsx` con persistencia por panel en `chatStore.js`, y `AgentsView.jsx`). Cada cliente de `praxeon/agent_llm.py` lo traduce a
+  su parámetro nativo verificado con degradación silenciosa si el modelo/API no lo admite: OpenAI/compatibles (`reasoning_effort`, con reintento
+  sin parámetro ante HTTP 400), Ollama `/api/chat` (`think`, degradación en 2 etapas nivel→booleano→omitir), Anthropic (`thinking` con
+  `budget_tokens` 1024/4096/10240, ajuste de `max_tokens` y omisión de `temperature`), Gemini (`ThinkingConfig` con `ThinkingLevel` en v3+ o
+  `thinking_budget` en v2.5, degradación en Gemma y reintento ante respuesta vacía), Claude CLI (`--effort`) y Agy CLI (reescritura de sufijo
+  `--model <base> --effort <nivel>`, degradación silenciosa en modelos de nivel único). Validado en `agentbench --reasoning-level low` (12/12
+  éxito, 0 % daño): `agy:gemini-3.8-flash-medium` −96,2 % razonamiento / −43,3 % coste / −53,0 % tiempo; `gemini:gemini-3.6-flash` −30,0 % coste / −23,1 % tiempo.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

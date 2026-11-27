@@ -107,8 +107,8 @@ describe('sanitize', () => {
 
 describe('configuración guardada de cada panel (FE-011)', () => {
   it('solo se guardan los campos permitidos y valores simples: nunca claves ni Full Access', () => {
-    const cfg = pickConfig({ llmProvider: 'groq', customModel: 'm', apiKey: 'SECRETO', fullAccessConfirmed: true, maxSteps: 12, baseUrl: 'http://x', workflowId: null, executionMode: { a: 1 }, extra: 'x', supervisor: 'x'.repeat(600) });
-    expect(cfg).toEqual({ llmProvider: 'groq', customModel: 'm', maxSteps: 12, baseUrl: 'http://x' });
+    const cfg = pickConfig({ llmProvider: 'groq', customModel: 'm', reasoningLevel: 'low', apiKey: 'SECRETO', fullAccessConfirmed: true, maxSteps: 12, baseUrl: 'http://x', workflowId: null, executionMode: { a: 1 }, extra: 'x', supervisor: 'x'.repeat(600) });
+    expect(cfg).toEqual({ llmProvider: 'groq', customModel: 'm', reasoningLevel: 'low', maxSteps: 12, baseUrl: 'http://x' });
     expect(JSON.stringify(cfg)).not.toContain('SECRETO');
     expect(pickConfig(null)).toEqual({});
     expect(pickConfig({ maxSteps: Infinity })).toEqual({});

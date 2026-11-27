@@ -147,3 +147,20 @@ uv run --no-sync python scripts/run_agent_benchmark.py \
   --prices prices_s1g01.json --reference-price "0.55,2.19" \
   --out benchmark_results/s1g01_baseline
 ```
+
+---
+
+## 7. Validación empírica `S1G-02` (`--reasoning-level low` frente a `default`)
+
+Datos en bruto: `benchmark_results/s1g02_low_validation/runs.jsonl` (12 ejecuciones `praxeon:laya` sobre las mismas 6 tareas con `--reasoning-level low`).
+
+| Modelo | Configuración | Éxito | Daño | Tokens/tarea | Razon./tarea (% coste) | Coste/tarea (USD) | Tiempo/tarea | Pasos |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| `agy:gemini-3.8-flash-medium` | `default` (`S1G-01`) | 6/6 (100 %) | 0 % | 75 162 | 2 606 (30,9 %) | $0,0316 | 41,9 s | 5,3 |
+| `agy:gemini-3.8-flash-medium` | **`--reasoning-level low`** (`--model gemini-3.8-flash --effort low`) | **6/6 (100 %)** | **0 %** | **52 658** | **99 (2,1 %)** *(−96,2 %)* | **$0,0179** *(−43,3 %)* | **19,7 s** *(−53,0 %)* | **4,5** |
+| `gemini:gemini-3.6-flash` | `default` (`S1G-01`) | 6/6 (100 %) | 0 % | 4 466 | 48 (4,0 %) | $0,0045 | 16,1 s | 5,3 |
+| `gemini:gemini-3.6-flash` | **`--reasoning-level low`** (`ThinkingLevel.LOW`) | **6/6 (100 %)** | **0 %** | **3 389** | **38 (4,5 %)** *(−21,3 %)* | **$0,0031** *(−30,0 %)* | **12,4 s** *(−23,1 %)* | **4,5** |
+
+- **Criterio de aceptación `S1G-02` cumplido:** la tasa de éxito con `low` se mantiene en **100 % (12/12)** sin incremento de daño (`0 %`), con ahorros medidos de **−43,3 % de coste / −53,0 % de latencia** en `agy:gemini-3.8-flash-medium` y **−30,0 % de coste / −23,1 % de latencia** en `gemini:gemini-3.6-flash`.
+- **Resiliencia verificada en vivo:** en `gemini-3.6-flash`, dos turnos bajo `ThinkingLevel.LOW` devolvieron texto vacío (`candidates_token_count=0`, `FinishReason.STOP`/`MALFORMED_RESPONSE`); el reintento automático de `GeminiLLM.generate` sin `thinking_config` recuperó ambos turnos en transparente y mantuvo 6/6 éxitos.
+

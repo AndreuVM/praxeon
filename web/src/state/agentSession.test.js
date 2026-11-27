@@ -385,6 +385,19 @@ describe('acciones', () => {
     expect(store.getState().session.agyToolsEnabled).toEqual({ groups: ['file_write'], titles: ['file_write'] });
   });
 
+  it('startMission reenvía reasoning_level cuando se configura (S1G-02)', async () => {
+    const env = makeEnv();
+    const store = new AgentSession(env.deps);
+    await store.startMission({
+      goal: 'revisa tests', llm_provider: 'gemini', llm_model: 'gemini-3.6-flash', reasoning_level: 'low', supervisor: 'laya',
+    });
+    expect(env.api.runMission).toHaveBeenCalledWith(expect.objectContaining({
+      llm_provider: 'gemini',
+      llm_model: 'gemini-3.6-flash',
+      reasoning_level: 'low',
+    }));
+  });
+
   it('startMission limpia finalAnswer y reinicia maxSeq al encadenar una segunda misión en el mismo panel', async () => {
     let duringCall = null;
     const env = makeEnv({

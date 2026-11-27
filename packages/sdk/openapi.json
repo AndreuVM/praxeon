@@ -11610,6 +11610,24 @@
             "minimum": 1.0,
             "title": "Timeout Seconds",
             "default": 60
+          },
+          "reasoning_level": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Level",
+            "description": "Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)"
           }
         },
         "type": "object",
@@ -12108,6 +12126,24 @@
             ],
             "title": "Llm Model",
             "description": "Modelo específico de LLM"
+          },
+          "reasoning_level": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Level",
+            "description": "Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)"
           },
           "api_key": {
             "anyOf": [

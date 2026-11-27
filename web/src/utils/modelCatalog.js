@@ -13,6 +13,14 @@ export const PROVIDERS = [
   { value: 'openrouter', label: 'OpenRouter' },
 ];
 
+export const REASONING_LEVELS = [
+  { value: '', label: 'Por defecto del modelo' },
+  { value: 'off', label: 'Sin razonamiento (off)' },
+  { value: 'low', label: 'Bajo (low)' },
+  { value: 'medium', label: 'Medio (medium)' },
+  { value: 'high', label: 'Alto (high)' },
+];
+
 export const BUILTIN_MODELS = {
   groq: ['llama-3.3-70b-versatile', 'qwen-2.5-coder-32b', 'deepseek-r1-distill-llama-70b', 'llama-3.1-8b-instant'],
   ollama: ['qwen2.5-coder:7b', 'qwen2.5-coder:1.5b', 'qwen2.5-coder:14b', 'llama3.2:3b', 'deepseek-r1:7b', 'mistral:7b'],

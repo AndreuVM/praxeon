@@ -156,7 +156,7 @@ export class AgentSession {
   // ------------------------------------------------------------------ acciones ---------------------------------------------------------
   async startMission({
     goal, execution_mode, autonomous = false, allow_unattended_execution = false, full_access_confirmed = false, llm_provider, llm_model,
-    decision_model, supervisor, max_steps, llm_failure_policy, api_key, base_url, workspace_root, chat_history, workflow_id, attachments,
+    reasoning_level, decision_model, supervisor, max_steps, llm_failure_policy, api_key, base_url, workspace_root, chat_history, workflow_id, attachments,
     agy_tools, agy_tools_ack, agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
   }) {
     const { api, chats } = this.deps;
@@ -178,7 +178,7 @@ export class AgentSession {
 
     try {
       const res = await api.runMission({
-        goal, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, decision_model,
+        goal, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, reasoning_level, decision_model,
         api_key, base_url, supervisor: decision_model?.provider || supervisor, max_steps, llm_failure_policy, step_delay_ms: 1000,
         workspace_root, chat_history, workflow_id, attachments, agy_tools, agy_tools_ack,
         agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,

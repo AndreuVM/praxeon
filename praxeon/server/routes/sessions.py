@@ -147,6 +147,7 @@ def run_mission(
             workspace_root=req.workspace_root,
             llm_provider=req.llm_provider or "simulator",
             llm_model=req.llm_model,
+            reasoning_level=req.reasoning_level,
             api_key=req.api_key,
             base_url=req.base_url,
             supervisor=req.supervisor or "laya",
