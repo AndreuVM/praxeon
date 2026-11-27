@@ -341,6 +341,12 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   comprobaciones de seguridad. En el A/B pareado de `agentbench` (`praxeon:laya`, 12 ejecuciones, `docs/benchmarks/s1g_reasoning_baseline.md` §9),
   mantuvo 0 % de `BLOCK`/daño pero **no redujo tokens de forma consistente** (`gemini-3.6-flash` +6,1 % tokens y éxito 5/6 vs 6/6; `agy` subió
   en 4/6 tareas), por lo que **se mantiene desactivado por defecto** según la puerta de decisión del RFC.
+- **Revisión y cierre de elementos aplazados de RFC-PRAXEON-S1-GOV (`S1G-06`)**: con los datos acumulados de 148 ejecuciones supervisadas
+  (`docs/benchmarks/s1g_reasoning_baseline.md` §10 y `docs/plans/2026-11-13-analisis-rfc-gobernador-s1.md` §5) se confirma el rechazo definitivo
+  de `S1_DETERMINISTIC`, se desestima `SymbolTableProxy` (mediana de rutas 7 chars, argumentos 28 chars: ahorro ~0 % frente a alta superficie
+  de seguridad), se confirma cubierto el modelo por nodo de workflow (`ModelConfig` + `_run_workflow_mission`) manteniendo prohibido alternar
+  modelos por paso (caché de prefijo real 63–79 %), y se mantiene `COMPRESS_BATCH = 6` (95,9 % de misiones acaban en < 10 pasos; con tarifa
+  10:1 de caché reducirlo encarecería misiones de 6–9 pasos).
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

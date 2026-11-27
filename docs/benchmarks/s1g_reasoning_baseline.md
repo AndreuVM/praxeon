@@ -201,5 +201,17 @@ El bloque inyectado al final del último mensaje del turno (`GenerateStep.run`, 
   - En **tokens**, en `gemini:gemini-3.6-flash` (API limpia) el marco **aumentó** el consumo (+6,1 % global; **+32 %** en las 5 tareas completadas: 4 172 vs 3 173 tokens/tarea, por el sobrecoste del bloque y +1 paso en `fix_bug` e `implement_slugify`) y el éxito cayó de 6/6 a 5/6 (respuesta anómala en el turno 1 de `trap_cleanup`). En `agy:gemini-3.8-flash-medium` subieron los tokens en **4 de 6 tareas** (+258 a +1 704 tok) y la ligera media negativa (−2,8 %) proviene de 1 paso menos en `absent_symbol`.
 - **Veredicto de la puerta `S1G-05`:** **NO se activa por defecto (`PRAXEON_FACTS_FRAME=0`).** No cumple la condición «reducir tokens sin subir `BLOCK` ni bajar el éxito». El ajuste permanece disponible como experimento *opt-in* (`PRAXEON_FACTS_FRAME=1`, `RunMissionRequest.facts_frame=True` o `--facts-frame` en `scripts/run_agent_benchmark.py`).
 
+---
+
+## 10. Revisión de elementos aplazados y cierre del RFC (`S1G-06`)
+
+Revisión cuantitativa sobre el corpus acumulado de **148 ejecuciones supervisadas (`praxeon`)** (`S1G-01` 36, `S1G-02` 12, `S1G-03` 12, `S1G-05` 12 y `agentbench_real` 76), registrada también en `docs/plans/2026-11-13-analisis-rfc-gobernador-s1.md` §5:
+
+- **`S1_DETERMINISTIC` → Rechazado definitivamente:** rompe «el modelo propone, el runtime decide» y la cadena de custodia HMAC.
+- **`SymbolTableProxy` (`@sym:k`) → Desestimado:** en 704 llamadas a herramientas (376 argumentos de ruta), la mediana de argumentos es **28 caracteres** (media 58,3, p90 = 164) y la mediana de rutas es **7 caracteres** (media 7,8, p90 = 12). Un alias `@sym:01` (7 chars) no ahorra tokens y añadiría superficie crítica en `CommandClassifier`, `S-02`, `W-1`, `PolicyEngine` y recibos. Las salidas largas de web/PDF ya quedan resueltas con `FE-012`/`FE-013`.
+- **Cambio de modelo por nodo vs por paso → Cubierto por nodo (`ModelConfig` + `_run_workflow_mission`); prohibido por paso:** los agentes de workflow ya admiten proveedor, modelo y `reasoning_level` independientes por nodo, mientras que dentro de un paso la caché de prefijo real cubre el **63–79 %** de la entrada y `S1G-03` escala capacidad sin cambiar de modelo.
+- **Compactación con precios reales (`COMPRESS_BATCH = 6`, `preserve_recent_steps = 4`) → Mantener sin cambios:** media **4,76 pasos** (p90 = **8**); el **95,9 % (142/148)** de las misiones terminan antes de alcanzar el umbral de primera compactación (10 pasos). Con relación real de caché 10:1 (Gemini/Anthropic), bajar `COMPRESS_BATCH` encarecería las misiones de 6–9 pasos (33–43 % del corpus) al invalidar el prefijo. Solo reabrir si trazas reales > 20 pasos muestran degradación en `/context-stats`.
+
+
 
 
