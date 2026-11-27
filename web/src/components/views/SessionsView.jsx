@@ -10,6 +10,7 @@ import {
   Bot,
   Play,
   Trash2,
+  Download,
 } from 'lucide-react';
 import { confirmDialog } from '../Dialogs';
 import { ViewPage, ViewHeader, Chip, Segmented, SearchField, Field, EmptyState, Modal } from '../ui';
@@ -23,6 +24,7 @@ export default function SessionsView({
   onDeleteSession,
   onClearOldSessions,
   onNewCleanSession,
+  onExportSession,
 }) {
   const [filter, setFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -223,6 +225,19 @@ export default function SessionsView({
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {onExportSession && (
+                      <button
+                        className="btn-icon"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExportSession(s.session_id);
+                        }}
+                        title="Exportar sesión (JSON)"
+                        aria-label={`Exportar la sesión ${s.session_id}`}
+                      >
+                        <Download size={14} strokeWidth={1.6} />
+                      </button>
+                    )}
                     {onDeleteSession && (
                       <button
                         className="btn-icon"

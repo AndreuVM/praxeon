@@ -67,6 +67,8 @@ class EventType(str, Enum):
     AGY_IMAGE_GENERATED = "agy.image_generated"
     # S1G-03: escalada selectiva del nivel de razonamiento tras un veto recuperable (REPLAN / ABSTAIN)
     REASONING_ESCALATED = "reasoning.escalated"
+    # S1G-04: telemetría de nivel, tokens de razonamiento y coste real de un paso del LLM
+    REASONING_RECORDED = "reasoning.recorded"
 
 
 class RuntimeEvent(BaseModel):

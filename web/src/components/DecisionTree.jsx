@@ -10,6 +10,7 @@ export default function DecisionTree({
   nodes = [],
   selectedNodeId = 'node-5',
   onSelectNode,
+  onExport,
 }) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 30, y: 10 });
@@ -196,7 +197,7 @@ export default function DecisionTree({
           <button onClick={handleResetZoom} className="btn-icon" title="Ajustar vista" aria-label="Ajustar vista">
             <Maximize2 size={15} />
           </button>
-          <button className="btn-icon" title="Exportar árbol" aria-label="Exportar árbol">
+          <button onClick={onExport} disabled={!onExport} className="btn-icon" title="Exportar sesión (JSON)" aria-label="Exportar sesión">
             <Download size={15} />
           </button>
         </div>

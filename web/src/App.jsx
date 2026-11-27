@@ -11,6 +11,7 @@ import PanelsArea from './components/panels/PanelsArea';
 import CommandPalette from './components/CommandPalette';
 import StepDetail from './components/StepDetail';
 import EventsPanel from './components/EventsPanel';
+import EfficiencyPanel from './components/EfficiencyPanel';
 import DecisionTree from './components/DecisionTree';
 import ProposeActionModal from './components/ProposeActionModal';
 import SessionsModal from './components/SessionsModal';
@@ -27,6 +28,7 @@ import { MAIN_ID, addPanel, closePanel, focusPanel, initialLayout, layoutStore, 
 import { approvalQueue, noticeFor } from './utils/approvals';
 import { buildCascadeDecisionModel } from './utils/cascadeConfig';
 import { rebuildChatFromSession } from './utils/chatFromEvents';
+import { downloadJsonFile } from './utils/reasoningTelemetry';
 
 const SessionsView = React.lazy(() => import('./components/views/SessionsView'));
 const DecisionsView = React.lazy(() => import('./components/views/DecisionsView'));
@@ -83,9 +85,10 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [switchWorkspace]);
 
-  // Cajón de detalle: null (cerrado) | 'map' | 'step' | 'events'
+  // Cajón de detalle: null (cerrado) | 'map' | 'step' | 'efficiency' | 'events'
   const [drawerTab, setDrawerTab] = useState(null);
   const [drawerWide, setDrawerWide] = useState(false);
+  const [contextStats, setContextStats] = useState(null);
   const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 980px)').matches);
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 980px)');
@@ -318,6 +321,35 @@ export default function App() {
   const handleStartMission = (cfg) => live.startMission(cfg);
   const handlePauseMission = () => live.pause();
   const handleResumeMission = () => live.resume();
+
+  const refreshContextStats = useCallback(async (sid) => {
+    if (!sid || sid === 'ready') {
+      setContextStats(null);
+      return;
+    }
+    const res = await api.fetchSessionContextStats(sid);
+    if (res?.data) setContextStats(res.data);
+  }, []);
+
+  useEffect(() => {
+    if (drawerTab === 'efficiency' && session.sessionId && session.sessionId !== 'ready') {
+      refreshContextStats(session.sessionId);
+    }
+  }, [drawerTab, session.sessionId, isRunning, refreshContextStats]);
+
+  const handleExportSession = useCallback(async (sid) => {
+    const targetSid = sid || session.sessionId;
+    if (!targetSid || targetSid === 'ready') return;
+    try {
+      const res = await api.exportSession(targetSid);
+      if (res?.data) {
+        downloadJsonFile(`praxeon-session-${targetSid}.json`, res.data);
+        notify(`Sesión #${targetSid} exportada en JSON.`, { tone: 'info' });
+      }
+    } catch (err) {
+      notify(err?.message || `No se pudo exportar la sesión #${targetSid}.`);
+    }
+  }, [session.sessionId]);
   const handleStopMission = () => live.stop();
 
   // Refrescar lista de sesiones
@@ -422,6 +454,7 @@ export default function App() {
         ]
       : []),
     { id: 'open-map', group: 'Conversación', label: 'Abrir el mapa de decisiones', icon: MapIcon, run: () => openDrawer('map') },
+    { id: 'open-efficiency', group: 'Conversación', label: 'Ver eficiencia y razonamiento por paso', icon: Activity, run: () => openDrawer('efficiency') },
     { id: 'open-events', group: 'Conversación', label: 'Ver los eventos de la sesión', icon: ScrollText, run: () => openDrawer('events') },
     { id: 'open-sessions', group: 'Conversación', label: 'Abrir las sesiones registradas', icon: History, run: () => setIsSessionsOpen(true) },
     { id: 'propose', group: 'Conversación', label: 'Proponer una acción manual', icon: SquarePen, run: () => setIsProposeOpen(true) },
@@ -527,6 +560,7 @@ export default function App() {
                   onDeleteSession={handleDeleteSession}
                   onClearOldSessions={handleClearOldSessions}
                   onNewCleanSession={handleNewCleanSession}
+                  onExportSession={handleExportSession}
                 />
               )}
 
@@ -621,7 +655,12 @@ export default function App() {
               onClose={() => setDrawerTab(null)}
             >
               {drawerTab === 'map' && (
-                <DecisionTree nodes={nodes} selectedNodeId={selectedNodeId} onSelectNode={handleSelectNode} />
+                <DecisionTree
+                  nodes={nodes}
+                  selectedNodeId={selectedNodeId}
+                  onSelectNode={handleSelectNode}
+                  onExport={session.sessionId && session.sessionId !== 'ready' ? () => handleExportSession(session.sessionId) : undefined}
+                />
               )}
               {drawerTab === 'step' && (
                 <div style={{ flex: 1, overflowY: 'auto', padding: '18px' }}>
@@ -630,9 +669,21 @@ export default function App() {
                     nodeId={selectedNodeId}
                     title={selectedNode && selectedNodeId !== 'start' ? selectedNode.label : ''}
                     session={session}
+                    reasoning={stepDecision?.reasoning || events.find((e) => e.type === 'reasoning.recorded' && e.payload?.step === stepDecision?.sequence)?.payload || null}
                     onApprove={handleApprove}
                     onReject={handleReject}
                     onExecute={handleExecute}
+                  />
+                </div>
+              )}
+              {drawerTab === 'efficiency' && (
+                <div style={{ flex: 1, overflowY: 'auto', padding: '18px' }}>
+                  <EfficiencyPanel
+                    sessionId={session.sessionId}
+                    events={events}
+                    contextStats={contextStats}
+                    onExportSession={handleExportSession}
+                    onRefreshStats={refreshContextStats}
                   />
                 </div>
               )}

@@ -385,10 +385,27 @@ def get_session_context_stats(
             detail=f"Sesión '{session_id}' no encontrada.",
         )
     metrics = service.context_manager.get_metrics()
+    reasoning_telemetry = service.get_session_reasoning_telemetry(session_id)
     return APIResponse(data={
         "session_id": session_id,
         "context_metrics": metrics,
+        "reasoning_telemetry": reasoning_telemetry,
     })
+
+
+@router.get("/{session_id}/export", response_model=APIResponse[dict[str, Any]])
+def export_session(
+    session_id: str,
+    service: RuntimeApplicationService = Depends(get_runtime_service),
+) -> APIResponse[dict[str, Any]]:
+    """Exporta la sesión completa (resumen, árbol, eventos, decisiones, métricas de contexto y telemetría de razonamiento S1G-04)."""
+    exported = service.export_session(session_id)
+    if not exported:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sesión '{session_id}' no encontrada.",
+        )
+    return APIResponse(data=exported)
 
 
 

@@ -4,6 +4,7 @@ import { ChevronsLeft, ChevronsRight, X } from 'lucide-react';
 const TABS = [
   { id: 'map', label: 'Mapa' },
   { id: 'step', label: 'Paso' },
+  { id: 'efficiency', label: 'Eficiencia' },
   { id: 'events', label: 'Eventos' },
 ];
 

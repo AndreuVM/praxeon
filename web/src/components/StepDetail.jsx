@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Maximize2, Minimize2 } from 'lucide-react';
+import { formatCostUsd, formatTokens, levelLabel } from '../utils/reasoningTelemetry';
 
 const VERDICTS = {
   ALLOW: { label: 'Permitido', color: 'var(--ok)' },
@@ -61,7 +62,7 @@ const textLink = { background: 'none', border: 0, padding: 0, color: 'var(--mute
  * Detalle de un paso (pestaña «Paso» del cajón). Primero lo que decide: veredicto, acción, motivo y valores clave.
  * Evidencia, política y recibo quedan plegados (RD-D1).
  */
-export default function StepDetail({ decision = null, session = {}, title = '', onApprove, onReject, onExecute, nodeId = null }) {
+export default function StepDetail({ decision = null, session = {}, title = '', onApprove, onReject, onExecute, nodeId = null, reasoning = null }) {
   const [copied, setCopied] = useState(false);
   const [actionWrapped, setActionWrapped] = useState(true);
   const [actionExpanded, setActionExpanded] = useState(false);
@@ -206,6 +207,25 @@ export default function StepDetail({ decision = null, session = {}, title = '', 
         <Kv label="Herramienta" mono>{tool}</Kv>
         <Kv label="Proveedor">{effectiveProvider}</Kv>
         <Kv label="Modelo">{effectiveModel}</Kv>
+        {(reasoning || decision.reasoning) && (() => {
+          const r = reasoning || decision.reasoning;
+          return (
+            <>
+              <Kv label="Razonamiento">
+                <span>{levelLabel(r.reasoning_level)}</span>
+                {r.escalated && <span style={{ marginLeft: '6px', color: 'var(--accent)', fontSize: 'var(--fs-label)' }}>(escalado)</span>}
+              </Kv>
+              {typeof r.output_tokens === 'number' && (
+                <Kv label="Tokens (razon. / sal. / ent.)" mono>
+                  {formatTokens(r.reasoning_tokens || 0)} / {formatTokens(r.output_tokens || 0)} / {formatTokens(r.prompt_tokens || 0)}
+                </Kv>
+              )}
+              {typeof r.cost_usd === 'number' && (
+                <Kv label="Coste del paso" mono>{formatCostUsd(r.cost_usd)}</Kv>
+              )}
+            </>
+          );
+        })()}
         <Kv label="Riesgo">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', color: riskColor }}>
             <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: riskColor }} />

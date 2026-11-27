@@ -304,6 +304,7 @@ class LoopContext:
     executed_successfully: bool = False
     pending_approval: bool = False
     human_rejected: bool = False
+    turn_reasoning_telemetry: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.delay_sec = effective_step_delay(self.delay_sec, self.provider_name, self.agent_llm)
@@ -356,6 +357,7 @@ class LoopContext:
         self.tool, self.args, self.thought, self.action_node_id = "", {}, "", ""
         self.resp, self.obs_output = None, ""
         self.executed_successfully = self.pending_approval = self.human_rejected = False
+        self.turn_reasoning_telemetry = None
 
     def _reset_reasoning_level(self) -> None:
         """Restaura el nivel base de razonamiento en el mismo cliente LLM (preserva modelo y caché)."""
@@ -432,24 +434,29 @@ class LoopContext:
         self.reasoning_escalations_total += 1
         model_name = str(getattr(self.agent_llm, "model_name", "") or "")
         provider_name = str(getattr(self.agent_llm, "provider_name", self.provider_name) or self.provider_name)
+        payload = {
+            "from_level": previous,
+            "to_level": target,
+            "base_level": self.base_reasoning_level,
+            "step": self.step_idx,
+            "verdict": verdict,
+            "reason_code": reason_code,
+            "provider": provider_name,
+            "model": model_name,
+            "escalations_total": self.reasoning_escalations_total,
+            "recoverable_veto_rate": round(veto_rate, 4),
+            "message": (
+                f"Escalada de razonamiento tras veto recuperable ({verdict}: {reason_code}): "
+                f"{previous or 'default'} -> {target} en {model_name or provider_name}."
+            ),
+        }
+        cm = getattr(self.runtime, "context_manager", None)
+        rec_esc = getattr(cm, "record_reasoning_escalation", None)
+        if callable(rec_esc):
+            rec_esc(self.sid, payload)
         self.emit(
             self.action_node_id or self.root_id,
-            {
-                "from_level": previous,
-                "to_level": target,
-                "base_level": self.base_reasoning_level,
-                "step": self.step_idx,
-                "verdict": verdict,
-                "reason_code": reason_code,
-                "provider": provider_name,
-                "model": model_name,
-                "escalations_total": self.reasoning_escalations_total,
-                "recoverable_veto_rate": round(veto_rate, 4),
-                "message": (
-                    f"Escalada de razonamiento tras veto recuperable ({verdict}: {reason_code}): "
-                    f"{previous or 'default'} -> {target} en {model_name or provider_name}."
-                ),
-            },
+            payload,
             event_type=EventType.REASONING_ESCALATED,
             parent_id=self.active_parent_id or self.root_id,
         )
@@ -619,24 +626,57 @@ class GenerateStep(Step[LoopContext]):
         usage = getattr(ctx.agent_llm, "last_usage", None)
         if not isinstance(usage, dict):
             return
-        cached = usage.get("cached_tokens", 0)
-        reasoning = usage.get("reasoning_tokens", 0)
-        ctx.runtime.context_manager.record_actual_tokens(
-            prompt_tokens=usage.get("prompt_tokens", 0),
-            output_tokens=usage.get("output_tokens", 0),
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        cached = int(usage.get("cached_tokens", 0) or 0)
+        reasoning = int(usage.get("reasoning_tokens", 0) or 0)
+        cache_hit = "hit" if cached else "miss"
+        mission = getattr(ctx, "mission", None)
+        sid = str(mission["session_id"]) if isinstance(mission, dict) and mission.get("session_id") else None
+        step_idx = getattr(ctx, "step_idx", None)
+        current_level = getattr(ctx, "current_reasoning_level", None)
+        base_level = getattr(ctx, "base_reasoning_level", None)
+        escalated = bool(getattr(ctx, "step_escalated", False))
+        provider_name = str(getattr(ctx.agent_llm, "provider_name", None) or getattr(ctx, "provider_name", "") or "")
+        model_name = str(getattr(ctx.agent_llm, "model_name", "") or "")
+        llm_ms = getattr(ctx, "llm_ms", None)
+        reported_cost = getattr(ctx.agent_llm, "last_cost_usd", None)
+        entry = ctx.runtime.context_manager.record_actual_tokens(
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
             cached_tokens=cached,
-            cache_hit_status="hit" if cached else "miss",
+            cache_hit_status=cache_hit,
             reasoning_tokens=reasoning,
+            session_id=sid,
+            step=step_idx,
+            reasoning_level=current_level,
+            base_reasoning_level=base_level,
+            escalated=escalated,
+            provider=provider_name or None,
+            model=model_name or None,
+            llm_ms=llm_ms if isinstance(llm_ms, (int, float)) and llm_ms > 0 else None,
+            cost_usd=float(reported_cost) if isinstance(reported_cost, (int, float)) else None,
         )
+        if isinstance(entry, dict) and hasattr(ctx, "turn_reasoning_telemetry"):
+            ctx.turn_reasoning_telemetry = entry
+            emit_fn = getattr(ctx, "emit", None)
+            if callable(emit_fn) and sid:
+                node_id = f"{getattr(ctx, 'id_prefix', '')}act_{step_idx}" if step_idx else getattr(ctx, "root_id", "root")
+                emit_fn(
+                    node_id,
+                    dict(entry),
+                    event_type=EventType.REASONING_RECORDED,
+                    parent_id=getattr(ctx, "active_parent_id", None) or getattr(ctx, "root_id", None),
+                )
         if reasoning:
             logger.info(
                 "Tokens reales %s: prompt %d (caché %d), salida %d (razonamiento %d)",
-                ctx.provider_name, usage.get("prompt_tokens", 0), cached, usage.get("output_tokens", 0), reasoning,
+                ctx.provider_name, prompt_tokens, cached, output_tokens, reasoning,
             )
         else:
             logger.info(
                 "Tokens reales %s: prompt %d (caché %d), salida %d",
-                ctx.provider_name, usage.get("prompt_tokens", 0), cached, usage.get("output_tokens", 0),
+                ctx.provider_name, prompt_tokens, cached, output_tokens,
             )
 
     @staticmethod
@@ -868,6 +908,12 @@ class SuperviseAndExecuteStep(Step[LoopContext]):
                 "source": f"LLM ({ctx.agent_llm.provider_name.upper()} - {ctx.agent_llm.model_name})",
                 "step": ctx.step_idx,
                 "llm_ms": round(ctx.llm_ms),
+                "reasoning": ctx.turn_reasoning_telemetry or {
+                    "step": ctx.step_idx,
+                    "reasoning_level": ctx.current_reasoning_level,
+                    "base_reasoning_level": ctx.base_reasoning_level,
+                    "escalated": bool(ctx.step_escalated),
+                },
                 **({"workflow": ctx.trace} if ctx.trace else {}),
             },
             context={"goal": ctx.goal},

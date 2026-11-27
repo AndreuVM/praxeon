@@ -72,6 +72,7 @@ export function describeEvent(ev, executionMode) {
     case 'agy.tool_used': return `[AGY] Herramientas usadas: ${(p?.tools || []).map((t) => (t.detail ? `${t.name} (${t.detail})` : t.name)).join(', ') || 'ninguna'}${p?.denied ? ` · ${p.denied} bloqueada(s)` : ''}`;
     case 'agy.image_generated': return `[AGY] Imagen generada: ${p?.name || p?.rel_path}`;
     case 'reasoning.escalated': return `[RAZONAMIENTO] Escalado ${p?.from_level || 'default'} → ${p?.to_level || '?'} tras ${p?.verdict || 'REPLAN'} (${p?.reason_code || 'veto recuperable'})`;
+    case 'reasoning.recorded': return `[TOKENS] Paso ${p?.step ?? '?'}: ${p?.reasoning_level || 'default'}${p?.escalated ? ' (escalado)' : ''} · ${p?.reasoning_tokens ?? 0} razon. / ${p?.output_tokens ?? 0} salida`;
     default: return `[${evType}]`;
   }
 }
@@ -238,6 +239,7 @@ export function reduceEvent(state, ev, ctx = {}) {
         },
         capability: { issued: false, statusText: 'Evaluating...', token: null },
         reason: ev.payload?.thought_rationale || 'Evaluando paso en el pipeline...',
+        ...(ev.payload?.reasoning ? { reasoning: ev.payload.reasoning } : {}),
         evidenceTab: { groundingScore: 0.85, claims: ['Analyzing repository structure and code contracts.'], claimCount: 1, freshness: 'live' },
         receiptTab: {
           decisionId: ev.decision_id || `d_${actId}`,

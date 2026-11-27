@@ -42,6 +42,8 @@ class ContextMetricsDTO(BaseModel):
     actual_cached_tokens: int = 0
     actual_output_tokens: int = 0
     actual_reasoning_tokens: int = 0
+    actual_reasoning_output_ratio: float = 0.0
+    reasoning_escalations_total: int = 0
     actual_billed_tokens: int = 0
     cache_hit_status: str = "none"
 

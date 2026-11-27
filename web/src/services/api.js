@@ -168,6 +168,22 @@ export async function fetchSession(sessionId) {
   }
 }
 
+export async function fetchSessionContextStats(sessionId) {
+  try {
+    const res = await authFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/context-stats`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function exportSession(sessionId) {
+  const res = await authFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/export`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  return await res.json();
+}
+
 export async function createSession(goal, sessionId = null) {
   const payload = { goal };
   if (sessionId) payload.session_id = sessionId;

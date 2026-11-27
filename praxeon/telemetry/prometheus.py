@@ -188,6 +188,16 @@ class PrometheusMetricsExporter:
                 lines.append("# HELP praxeon_context_cache_hit_ratio Ratio of cache hits across all context lookups.")
                 lines.append("# TYPE praxeon_context_cache_hit_ratio gauge")
                 lines.append(f"praxeon_context_cache_hit_ratio {round(hit_ratio, 4)}")
+
+                reasoning_tokens = int(c_metrics.get("actual_reasoning_tokens", 0) or 0)
+                reasoning_escalations = int(c_metrics.get("reasoning_escalations_total", 0) or 0)
+                lines.append("# HELP praxeon_llm_reasoning_tokens_total Total LLM reasoning/thinking tokens recorded across sessions.")
+                lines.append("# TYPE praxeon_llm_reasoning_tokens_total counter")
+                lines.append(f"praxeon_llm_reasoning_tokens_total {reasoning_tokens}")
+
+                lines.append("# HELP praxeon_reasoning_escalations_total Total selective reasoning escalations triggered after recoverable vetoes.")
+                lines.append("# TYPE praxeon_reasoning_escalations_total counter")
+                lines.append(f"praxeon_reasoning_escalations_total {reasoning_escalations}")
             except Exception:
                 logger.debug('No se pudieron calcular las métricas de caché de contexto', exc_info=True)
 

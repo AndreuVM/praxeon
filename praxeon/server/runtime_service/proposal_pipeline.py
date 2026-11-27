@@ -209,6 +209,7 @@ class EmitProposedStep(Step[ProposalContext]):
                 "thought_rationale": proposal.thought_rationale,
                 "synthetic_fallback": ctx.is_synthetic,
                 "model_source": ctx.model_source,
+                **({"reasoning": prov["reasoning"]} if isinstance(prov.get("reasoning"), dict) else {}),
             },
             parent_id=parent_id,
             decision_id=ctx.decision_id,

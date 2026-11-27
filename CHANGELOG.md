@@ -324,6 +324,16 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   tasa de vetos recuperables supera `PRAXEON_REASONING_ESCALATION_MAX_VETO_RATE` (0,35 por defecto a partir del paso 4). `MeteredLLM` delega
   `reasoning_level`/`set_reasoning_level` al cliente interno. Validado con 21 tests nuevos y 12 ejecuciones `agentbench` (`praxeon:laya`, 12/12
   éxito, 0 % daño, −30,0 % tokens / −43,7 % coste en `agy` y −24,9 % tokens / −26,7 % coste en `gemini` frente a línea base `S1G-01`).
+- **Telemetría de razonamiento por paso en eventos, panel de eficiencia y exportación de sesión (`S1G-04`)**: amplía la contabilidad existente
+  (`ContextManager.record_actual_tokens` sin crear un ledger nuevo) para registrar por sesión y paso el nivel asignado, si el paso fue escalado,
+  los tokens de entrada/caché/salida/razonamiento, la latencia LLM y el coste estimado/reportado (sin inventar precios en modelos desconocidos),
+  agregando una comparativa explícita **sin escalada vs con escalada** (`by_escalation.normal` / `by_escalation.escalated`). Emite el evento
+  canónico `EventType.REASONING_RECORDED` (`reasoning.recorded`) por `EventBus`/WebSocket respetando la numeración monótona para gap recovery y
+  enriquece `action.proposed` con metadatos de razonamiento; reconstruye la telemetría de sesiones históricas desde `EventBus`. Expone
+  `reasoning_telemetry` en `GET /v1/sessions/{session_id}/context-stats`, añade `GET /v1/sessions/{session_id}/export` (exportación JSON completa
+  de la sesión), publica `praxeon_llm_reasoning_tokens_total` y `praxeon_reasoning_escalations_total` en Prometheus, y añade la pestaña
+  **Eficiencia** en el cajón (`EfficiencyPanel.jsx`, coste por paso con/sin escalada y botón «Exportar JSON»), detalles de razonamiento en
+  `StepDetail.jsx` y exportación directa en `SessionsView.jsx` y `DecisionTree.jsx`.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

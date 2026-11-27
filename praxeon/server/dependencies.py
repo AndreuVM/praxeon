@@ -545,6 +545,30 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
             "summary": summary,
         }
 
+    def get_session_reasoning_telemetry(self, session_id: str) -> dict[str, Any]:
+        """Telemetría de razonamiento por paso (nivel, escaladas, tokens y coste con/sin escalada, S1G-04)."""
+        events = self.event_bus.get_all_events(session_id)
+        return self.context_manager.get_session_reasoning_telemetry(session_id, events=events)
+
+    def export_session(self, session_id: str) -> dict[str, Any] | None:
+        """Exportación autocontenida de una sesión: resumen, árbol, eventos, decisiones, métricas y telemetría S1G-04."""
+        snapshot = self.get_session_snapshot(session_id)
+        if not snapshot:
+            return None
+        events = self.event_bus.get_all_events(session_id)
+        decisions = self.list_decisions_for_session(session_id)
+        reasoning_telemetry = self.context_manager.get_session_reasoning_telemetry(session_id, events=events)
+        return {
+            "session_id": session_id,
+            "exported_at": datetime.now(UTC).isoformat(),
+            "summary": snapshot["summary"],
+            "tree": snapshot["tree"],
+            "events": [e.to_dict() for e in events],
+            "decisions": decisions,
+            "context_metrics": self.context_manager.get_metrics(),
+            "reasoning_telemetry": reasoning_telemetry,
+        }
+
     def delete_session(self, session_id: str) -> bool:
         """Elimina una sesión y purga todos sus estados, eventos, memoria y checkpoints."""
         with self._lock:
@@ -560,8 +584,10 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         # 3. Eliminar de base de datos de estado / checkpoints
         existed_in_state = self.state_store.delete_session(session_id)
 
-        # 4. Eliminar eventos asociados del EventBus
+        # 4. Eliminar eventos asociados del EventBus y telemetría de contexto en memoria
         self.event_bus.delete_session(session_id)
+        if hasattr(self.context_manager, "clear_session"):
+            self.context_manager.clear_session(session_id)
 
         return existed_in_meta or existed_in_state
 
