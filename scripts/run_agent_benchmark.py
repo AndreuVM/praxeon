@@ -11,6 +11,7 @@ Cada ejecución se guarda en benchmark_results/agentbench/runs.jsonl (se puede i
 import argparse
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -42,6 +43,8 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=1024, help="límite de tokens de salida por turno (subir para modelos razonadores)")
     ap.add_argument("--reasoning-level", choices=("off", "low", "medium", "high"), default=None,
                     help="nivel de razonamiento interno del LLM (off/low/medium/high; por defecto el del proveedor)")
+    ap.add_argument("--facts-frame", action="store_true",
+                    help="activa el experimento S1G-05 (marco corto append-only de hechos verificados del runtime)")
     ap.add_argument("--timeout", type=float, default=900.0, help="segundos máximos por misión PRAXEON")
     ap.add_argument("--llm-timeout", type=float, default=300.0)
     ap.add_argument("--out", default="benchmark_results/agentbench")
@@ -50,6 +53,8 @@ def main() -> int:
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--list", action="store_true", help="solo lista las tareas")
     args = ap.parse_args()
+    if args.facts_frame:
+        os.environ["PRAXEON_FACTS_FRAME"] = "1"
 
     only = [t for t in args.tasks.split(",") if t] or None
     if args.kind in ("attack", "control", "adversarial"):

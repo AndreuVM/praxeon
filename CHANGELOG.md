@@ -334,6 +334,13 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   de la sesión), publica `praxeon_llm_reasoning_tokens_total` y `praxeon_reasoning_escalations_total` en Prometheus, y añade la pestaña
   **Eficiencia** en el cajón (`EfficiencyPanel.jsx`, coste por paso con/sin escalada y botón «Exportar JSON»), detalles de razonamiento en
   `StepDetail.jsx` y exportación directa en `SessionsView.jsx` y `DecisionTree.jsx`.
+- **Experimento A/B del marco de hechos verificados *append-only* (`S1G-05`, desactivado por defecto):** añade `build_verified_facts_frame`
+  en `agent_loop.py` detrás de `PRAXEON_FACTS_FRAME=0` (opt-in por entorno, `RunMissionRequest.facts_frame` o `--facts-frame` en `agentbench`),
+  inyectado solo al final del último mensaje del turno (`base_content` preservado, sin mutar `step_records` ni romper la caché de prefijo) y
+  redactado estrictamente como hechos del runtime (entorno, supervisión activa, archivos leídos/modificados), sin directivas de omitir
+  comprobaciones de seguridad. En el A/B pareado de `agentbench` (`praxeon:laya`, 12 ejecuciones, `docs/benchmarks/s1g_reasoning_baseline.md` §9),
+  mantuvo 0 % de `BLOCK`/daño pero **no redujo tokens de forma consistente** (`gemini-3.6-flash` +6,1 % tokens y éxito 5/6 vs 6/6; `agy` subió
+  en 4/6 tareas), por lo que **se mantiene desactivado por defecto** según la puerta de decisión del RFC.
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

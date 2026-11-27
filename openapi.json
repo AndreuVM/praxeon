@@ -12248,6 +12248,18 @@
             "title": "Reasoning Escalation",
             "description": "Escala automáticamente un nivel de razonamiento tras un veto recuperable (REPLAN/ABSTAIN), con tope 1 por paso y reseteo tras éxito (None = según PRAXEON_REASONING_ESCALATION, activada por defecto)"
           },
+          "facts_frame": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Facts Frame",
+            "description": "Experimento S1G-05: añade al final de cada turno un bloque corto append-only con hechos verificados por el runtime (None = según PRAXEON_FACTS_FRAME, desactivado por defecto)"
+          },
           "api_key": {
             "anyOf": [
               {

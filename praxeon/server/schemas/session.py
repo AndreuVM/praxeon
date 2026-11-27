@@ -81,6 +81,10 @@ class RunMissionRequest(BaseModel):
         None,
         description="Escala automáticamente un nivel de razonamiento tras un veto recuperable (REPLAN/ABSTAIN), con tope 1 por paso y reseteo tras éxito (None = según PRAXEON_REASONING_ESCALATION, activada por defecto)",
     )
+    facts_frame: bool | None = Field(
+        None,
+        description="Experimento S1G-05: añade al final de cada turno un bloque corto append-only con hechos verificados por el runtime (None = según PRAXEON_FACTS_FRAME, desactivado por defecto)",
+    )
     api_key: str | None = Field(None, description="Clave de API opcional para el proveedor LLM")
     base_url: str | None = Field(None, description="URL base opcional para endpoints locales o personalizados")
     supervisor: str | None = Field("laya", description="Motor de supervisión ('laya', 'typesafe', 'cascade')")

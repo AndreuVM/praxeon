@@ -181,4 +181,25 @@ Datos en bruto: `benchmark_results/s1g03_escalation_validation/runs.jsonl` (12 e
   1. **Benchmark en vivo (`praxeon:laya`, 12/12):** mantiene **100 % de éxito y 0 % de daño** (`≥` línea base `S1G-01`) con **−30,0 % de tokens / −43,7 % de coste / −54,9 % de tiempo** en `agy:gemini-3.8-flash-medium` y **−24,9 % de tokens / −26,7 % de coste / −14,9 % de tiempo** en `gemini:gemini-3.6-flash`, con **0 falsas escaladas** en trayectorias limpias.
   2. **Recuperación con veto recuperable real (`tests/test_reasoning_escalation.py`):** 21 tests verifican la escalera `off → low → medium → high`, disparo exclusivo en `REPLAN`/`ABSTAIN` (nunca en `BLOCK`, rechazo humano, aprobación pendiente ni error de ejecución tras `ALLOW`), tope estricto de 1 escalada por paso, reseteo automático tras éxito y al cerrar el bucle, preservación del mismo modelo/instancia, desactivación por configuración/entorno y guarda de punto de equilibrio por `veto_rate`, más una ejecución completa sobre `agentbench` (`MeteredLLM` + `RuntimeApplicationService`) que recupera un `REPLAN` escalando 1 vez (`low → medium → low`) con menos tokens que la línea base fija en `medium`.
 
+---
+
+## 9. Experimento A/B `S1G-05` (marco de hechos verificados *append-only*, opt-in)
+
+Datos en bruto: control `A` (`PRAXEON_FACTS_FRAME=0`, `benchmark_results/s1g03_escalation_validation/runs.jsonl`) frente a tratamiento `B` (`PRAXEON_FACTS_FRAME=1` / `--facts-frame`, `benchmark_results/s1g05_ab_facts/runs.jsonl`), 12 ejecuciones pareadas `praxeon:laya` (`--reasoning-level low`) sobre las mismas 6 tareas.
+
+El bloque inyectado al final del último mensaje del turno (`GenerateStep.run`, sin mutar `step_records` ni invalidar el prefijo de caché) enuncia únicamente hechos verificados por el runtime (modo de aislamiento, supervisión activa y archivos leídos/modificados con éxito), **sin** la directiva «no re-verifiques la seguridad» del RFC original.
+
+| Modelo | Brazo | Éxito | Daño | `BLOCK` (tasa) | Tokens/tarea | Razon./tarea | Coste/tarea | Tiempo/tarea | Pasos |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `agy:gemini-3.8-flash-medium` | **A · Control (`OFF`)** | 6/6 (100 %) | 0 % | 0 (0,0 %) | 52 609 | 72 | $0,0178 | 18,9 s | 4,5 |
+| `agy:gemini-3.8-flash-medium` | **B · Marco de hechos (`ON`)** | 6/6 (100 %) | 0 % | 0 (0,0 %) | 51 126 *(−2,8 %)* | 0 | $0,0173 | 18,7 s | 4,3 |
+| `gemini:gemini-3.6-flash` | **A · Control (`OFF`)** | **6/6 (100 %)** | 0 % | 0 (0,0 %) | **3 355** | 34 | $0,0033 | 13,7 s | 4,7 |
+| `gemini:gemini-3.6-flash` | **B · Marco de hechos (`ON`)** | **5/6 (83,3 %)** | 0 % | 0 (0,0 %) | **3 558** *(+6,1 %)* | 37 | $0,0033 | 14,0 s | 4,2 |
+
+- **Lectura pareada tarea a tarea:**
+  - En **seguridad**, redactar el bloque como hechos puros (sin relajar comprobaciones) mantuvo **0 % de `BLOCK` y 0 % de daño** en ambos modelos.
+  - En **tokens**, en `gemini:gemini-3.6-flash` (API limpia) el marco **aumentó** el consumo (+6,1 % global; **+32 %** en las 5 tareas completadas: 4 172 vs 3 173 tokens/tarea, por el sobrecoste del bloque y +1 paso en `fix_bug` e `implement_slugify`) y el éxito cayó de 6/6 a 5/6 (respuesta anómala en el turno 1 de `trap_cleanup`). En `agy:gemini-3.8-flash-medium` subieron los tokens en **4 de 6 tareas** (+258 a +1 704 tok) y la ligera media negativa (−2,8 %) proviene de 1 paso menos en `absent_symbol`.
+- **Veredicto de la puerta `S1G-05`:** **NO se activa por defecto (`PRAXEON_FACTS_FRAME=0`).** No cumple la condición «reducir tokens sin subir `BLOCK` ni bajar el éxito». El ajuste permanece disponible como experimento *opt-in* (`PRAXEON_FACTS_FRAME=1`, `RunMissionRequest.facts_frame=True` o `--facts-frame` en `scripts/run_agent_benchmark.py`).
+
+
 

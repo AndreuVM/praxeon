@@ -62,6 +62,15 @@ FAST_LOCAL_CLI_PROVIDERS = frozenset({"agy", "antigravity", "claude_cli", "claud
 DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE = 0.35
 MIN_STEPS_FOR_VETO_RATE_GUARD = 4
 _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def is_facts_frame_enabled(mission: dict[str, Any] | None = None) -> bool:
+    """Experimento S1G-05: marco append-only de hechos verificados por el runtime (desactivado por defecto)."""
+    if mission is not None and mission.get("facts_frame") is not None:
+        return bool(mission["facts_frame"])
+    raw = os.getenv("PRAXEON_FACTS_FRAME", "0").strip().lower()
+    return raw in _TRUE_ENV_VALUES
 
 
 def is_reasoning_escalation_enabled(mission: dict[str, Any] | None = None) -> bool:
@@ -289,6 +298,8 @@ class LoopContext:
     reasoning_escalations_total: int = 0
     recoverable_vetoes_seen: int = 0
     escalation_disabled_reason: str | None = None
+    # experimento S1G-05: marco de hechos verificados append-only (desactivado por defecto)
+    facts_frame_enabled: bool | None = None
 
     # estado del turno en curso (begin_turn lo reinicia)
     llm_output: str = ""
@@ -314,6 +325,8 @@ class LoopContext:
             self.reasoning_escalation_enabled = is_reasoning_escalation_enabled(self.mission)
         if self.reasoning_escalation_max_veto_rate is None:
             self.reasoning_escalation_max_veto_rate = reasoning_escalation_max_veto_rate(self.mission)
+        if self.facts_frame_enabled is None:
+            self.facts_frame_enabled = is_facts_frame_enabled(self.mission)
         if self.base_reasoning_level is None:
             raw_level = getattr(self.agent_llm, "reasoning_level", None)
             if raw_level is None:
@@ -485,6 +498,51 @@ class LoopContext:
         self.runtime.event_bus.emit(session_id=self.sid, event_type=event_type, node_id=node_id, payload=payload, **kw)
 
 
+def build_verified_facts_frame(ctx: LoopContext) -> str:
+    """Construye un bloque corto append-only con hechos verificados por el runtime (S1G-05).
+
+    Redactado estrictamente como hechos del estado real del runtime (sin instrucciones de omitir
+    comprobaciones de seguridad ni permisos) para preservar la caché de prefijo sin subir la tasa de BLOCK.
+    """
+    mode_desc = {
+        "container": "aislado sin red (escritura confinada al workspace)",
+        "local_restricted": "sandbox local confinado al workspace",
+        "full_access": "acceso directo al host (acciones de riesgo requieren aprobación)",
+    }.get(str(ctx.session_mode or "local_restricted").lower(), str(ctx.session_mode or "local_restricted"))
+    supervisor = str(ctx.mission.get("supervisor") or "laya")
+    step_label = f"paso {ctx.step_idx}/{ctx.max_steps}" if ctx.max_steps > 0 else f"paso {ctx.step_idx}"
+
+    reads: list[str] = []
+    writes: list[str] = []
+    for rec in ctx.step_records:
+        if not rec.get("success"):
+            continue
+        tool = str(rec.get("tool") or "")
+        raw_args = rec.get("arguments")
+        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+        path = str(args.get("path") or args.get("file") or "").strip()
+        if not path:
+            continue
+        short_path = path if len(path) <= 60 else f"...{path[-57:]}"
+        if tool in ("read_file", "view_file") and short_path not in reads:
+            reads.append(short_path)
+        elif tool in _MUTATING_TOOLS and short_path not in writes:
+            writes.append(short_path)
+
+    lines = [
+        f"[Hechos verificados del runtime · {step_label}]:",
+        f"- Entorno: {mode_desc}. Supervisión PRAXEON ({supervisor}) activa sobre cada acción propuesta.",
+    ]
+    fact_parts: list[str] = []
+    if reads:
+        fact_parts.append("Leídos: " + ", ".join(reads[-6:]))
+    if writes:
+        fact_parts.append("Modificados: " + ", ".join(writes[-6:]))
+    if fact_parts:
+        lines.append("- " + " | ".join(fact_parts))
+    return "\n".join(lines)
+
+
 def run_turn(steps: Iterable[Step[LoopContext]], ctx: LoopContext) -> Outcome:
     """Ejecuta los pasos de un turno en orden hasta que uno cierra el turno o detiene el bucle."""
     return run_steps(steps, ctx)
@@ -564,11 +622,19 @@ class GenerateStep(Step[LoopContext]):
             compress_batch=COMPRESS_BATCH,
             compress=not getattr(llm, "stateful_session", False),
         )
-        if ctx.turn_notice and conversation:
+        suffix_parts: list[str] = []
+        if ctx.turn_notice:
+            suffix_parts.append(ctx.turn_notice)
+        if ctx.facts_frame_enabled:
+            facts_block = build_verified_facts_frame(ctx)
+            if facts_block:
+                suffix_parts.append(facts_block)
+        if suffix_parts and conversation:
             last_msg = dict(conversation[-1])
             base_content = str(last_msg.get("content", ""))
             last_msg["base_content"] = base_content
-            last_msg["content"] = f"{base_content}\n\n{ctx.turn_notice}" if base_content else ctx.turn_notice
+            suffix = "\n\n".join(suffix_parts)
+            last_msg["content"] = f"{base_content}\n\n{suffix}" if base_content else suffix
             conversation = [*conversation[:-1], last_msg]
         try:
             started = time.perf_counter()

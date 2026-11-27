@@ -149,6 +149,7 @@ def run_mission(
             llm_model=req.llm_model,
             reasoning_level=req.reasoning_level,
             reasoning_escalation=req.reasoning_escalation,
+            facts_frame=req.facts_frame,
             api_key=req.api_key,
             base_url=req.base_url,
             supervisor=req.supervisor or "laya",
