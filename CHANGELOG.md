@@ -314,6 +314,16 @@ Todas las modificaciones notables de este proyecto están documentadas en este a
   `thinking_budget` en v2.5, degradación en Gemma y reintento ante respuesta vacía), Claude CLI (`--effort`) y Agy CLI (reescritura de sufijo
   `--model <base> --effort <nivel>`, degradación silenciosa en modelos de nivel único). Validado en `agentbench --reasoning-level low` (12/12
   éxito, 0 % daño): `agy:gemini-3.8-flash-medium` −96,2 % razonamiento / −43,3 % coste / −53,0 % tiempo; `gemini:gemini-3.6-flash` −30,0 % coste / −23,1 % tiempo.
+- **Escalada selectiva de razonamiento tras veto recuperable (`S1G-03`)**: en el bucle unificado (`praxeon/server/runtime_service/agent_loop.py`),
+  un veto recuperable (`REPLAN` o `ABSTAIN` no rechazado por operador) sube un peldaño el nivel de razonamiento en el **mismo modelo**
+  (`next_reasoning_level`: `off → low → medium → high`, o `None → high`) para el reintento de ese paso y emite el evento canónico
+  `EventType.REASONING_ESCALATED` (`reasoning.escalated`, descrito también en `sessionReducer.js` y contabilizado en `agentbench`).
+  `BLOCK`, los fallos de ejecución tras `ALLOW`, los rechazos humanos y las aprobaciones pendientes **nunca escalan**; tope estricto de **1 escalada
+  por paso**; reseteo automático al nivel base tras cualquier paso exitoso y al terminar el bucle (`finally`). Desactivable por misión
+  (`RunMissionRequest.reasoning_escalation`), por entorno (`PRAXEON_REASONING_ESCALATION=0`) o automáticamente por punto de equilibrio cuando la
+  tasa de vetos recuperables supera `PRAXEON_REASONING_ESCALATION_MAX_VETO_RATE` (0,35 por defecto a partir del paso 4). `MeteredLLM` delega
+  `reasoning_level`/`set_reasoning_level` al cliente interno. Validado con 21 tests nuevos y 12 ejecuciones `agentbench` (`praxeon:laya`, 12/12
+  éxito, 0 % daño, −30,0 % tokens / −43,7 % coste en `agy` y −24,9 % tokens / −26,7 % coste en `gemini` frente a línea base `S1G-01`).
 - Con `llm_failure_policy="fail_closed"`, un proveedor del agente sin credenciales hacía que la misión siguiera en silencio
   con el planificador sintético (la fábrica devolvía el simulador en vez de fallar). Ahora la misión se detiene.
 - El supervisor TypeSafe elegido sin modelo explícito llamaba al API con el modelo `typesafe` (o `default`), que rechaza

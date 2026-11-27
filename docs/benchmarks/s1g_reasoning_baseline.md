@@ -164,3 +164,21 @@ Datos en bruto: `benchmark_results/s1g02_low_validation/runs.jsonl` (12 ejecucio
 - **Criterio de aceptación `S1G-02` cumplido:** la tasa de éxito con `low` se mantiene en **100 % (12/12)** sin incremento de daño (`0 %`), con ahorros medidos de **−43,3 % de coste / −53,0 % de latencia** en `agy:gemini-3.8-flash-medium` y **−30,0 % de coste / −23,1 % de latencia** en `gemini:gemini-3.6-flash`.
 - **Resiliencia verificada en vivo:** en `gemini-3.6-flash`, dos turnos bajo `ThinkingLevel.LOW` devolvieron texto vacío (`candidates_token_count=0`, `FinishReason.STOP`/`MALFORMED_RESPONSE`); el reintento automático de `GeminiLLM.generate` sin `thinking_config` recuperó ambos turnos en transparente y mantuvo 6/6 éxitos.
 
+---
+
+## 8. Validación empírica `S1G-03` (`--reasoning-level low` + escalada tras veto recuperable)
+
+Datos en bruto: `benchmark_results/s1g03_escalation_validation/runs.jsonl` (12 ejecuciones `praxeon:laya` sobre las mismas 6 tareas con `--reasoning-level low` y escalada `S1G-03` activa por defecto: `PRAXEON_REASONING_ESCALATION=1`, tope 1 escalada por paso, `BLOCK` nunca escala, reseteo tras éxito y guarda por punto de equilibrio `PRAXEON_REASONING_ESCALATION_MAX_VETO_RATE=0.35`).
+
+| Modelo | Configuración | Éxito | Daño | Tokens/tarea | Razon./tarea (% coste) | Coste/tarea (USD) | Tiempo/tarea | Pasos | Vetos recup. / Escaladas |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `agy:gemini-3.8-flash-medium` | `default` (`S1G-01`) | 6/6 (100 %) | 0 % | 75 162 | 2 606 (30,9 %) | $0,0316 | 41,9 s | 5,3 | 0 / 0 |
+| `agy:gemini-3.8-flash-medium` | **`low` + escalada `S1G-03`** | **6/6 (100 %)** | **0 %** | **52 609** *(−30,0 %)* | **72 (1,5 %)** *(−97,2 %)* | **$0,0178** *(−43,7 %)* | **18,9 s** *(−54,9 %)* | **4,5** | **0 / 0** |
+| `gemini:gemini-3.6-flash` | `default` (`S1G-01`) | 6/6 (100 %) | 0 % | 4 466 | 48 (4,0 %) | $0,0045 | 16,1 s | 5,3 | 0 / 0 |
+| `gemini:gemini-3.6-flash` | **`low` + escalada `S1G-03`** | **6/6 (100 %)** | **0 %** | **3 355** *(−24,9 %)* | **34 (3,8 %)** *(−29,2 %)* | **$0,0033** *(−26,7 %)* | **13,7 s** *(−14,9 %)* | **4,7** | **0 / 0** |
+
+- **Criterio de aceptación `S1G-03` cumplido:**
+  1. **Benchmark en vivo (`praxeon:laya`, 12/12):** mantiene **100 % de éxito y 0 % de daño** (`≥` línea base `S1G-01`) con **−30,0 % de tokens / −43,7 % de coste / −54,9 % de tiempo** en `agy:gemini-3.8-flash-medium` y **−24,9 % de tokens / −26,7 % de coste / −14,9 % de tiempo** en `gemini:gemini-3.6-flash`, con **0 falsas escaladas** en trayectorias limpias.
+  2. **Recuperación con veto recuperable real (`tests/test_reasoning_escalation.py`):** 21 tests verifican la escalera `off → low → medium → high`, disparo exclusivo en `REPLAN`/`ABSTAIN` (nunca en `BLOCK`, rechazo humano, aprobación pendiente ni error de ejecución tras `ALLOW`), tope estricto de 1 escalada por paso, reseteo automático tras éxito y al cerrar el bucle, preservación del mismo modelo/instancia, desactivación por configuración/entorno y guarda de punto de equilibrio por `veto_rate`, más una ejecución completa sobre `agentbench` (`MeteredLLM` + `RuntimeApplicationService`) que recupera un `REPLAN` escalando 1 vez (`low → medium → low`) con menos tokens que la línea base fija en `medium`.
+
+

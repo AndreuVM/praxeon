@@ -12145,6 +12145,18 @@
             "title": "Reasoning Level",
             "description": "Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)"
           },
+          "reasoning_escalation": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Escalation",
+            "description": "Escala automáticamente un nivel de razonamiento tras un veto recuperable (REPLAN/ABSTAIN), con tope 1 por paso y reseteo tras éxito (None = según PRAXEON_REASONING_ESCALATION, activada por defecto)"
+          },
           "api_key": {
             "anyOf": [
               {

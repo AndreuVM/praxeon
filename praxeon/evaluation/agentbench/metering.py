@@ -67,6 +67,15 @@ class MeteredLLM(BaseAgentLLM):
     def stateful_session(self) -> bool:  # type: ignore[override]
         return bool(getattr(self.inner, "stateful_session", False))
 
+    @property
+    def reasoning_level(self) -> str | None:
+        return getattr(self.inner, "reasoning_level", None)
+
+    def set_reasoning_level(self, level: str | None) -> None:
+        setter = getattr(self.inner, "set_reasoning_level", None)
+        if callable(setter):
+            setter(level)
+
     def end_session(self) -> None:
         self.inner.end_session()
 

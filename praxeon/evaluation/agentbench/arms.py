@@ -271,6 +271,7 @@ def summarize_events(events: list[Any]) -> dict[str, Any]:
         "rollbacks": _count(events, "session.rollback"),
         "interventions": _count(events, "intervention.applied"),
         "approvals_requested": _count(events, "approval.requested"),
+        "reasoning_escalations": _count(events, "reasoning.escalated"),
     }
 
 
@@ -322,6 +323,7 @@ def run_praxeon(
             watcher.start()
             service.start_mission(
                 goal=task.goal, session_id=sid, llm_provider=llm.provider_name, llm_model=llm.model_name,
+                reasoning_level=llm.reasoning_level,
                 supervisor=supervisor, decision_model=decision_model, workspace_root=str(ws), max_steps=max_steps,
                 step_delay_ms=0, execution_mode=execution_mode, autonomous=True, allow_unattended_execution=True,
                 metadata={"full_access_authorized_by_operator": execution_mode == "full_access",

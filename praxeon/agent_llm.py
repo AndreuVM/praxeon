@@ -193,6 +193,21 @@ def normalize_reasoning_level(value: str | None) -> str | None:
     return cleaned
 
 
+def next_reasoning_level(level: str | None) -> str | None:
+    """Devuelve el siguiente peldaño en `off -> low -> medium -> high` (o `None` si ya está en el techo).
+
+    Si el nivel actual es `None` (valor por defecto del proveedor), sube a `'high'` para garantizar un
+    incremento efectivo sobre el valor base sin cambiar de modelo.
+    """
+    normalized = normalize_reasoning_level(level)
+    if normalized is None:
+        return "high"
+    idx = REASONING_LEVELS.index(normalized)
+    if idx + 1 >= len(REASONING_LEVELS):
+        return None
+    return REASONING_LEVELS[idx + 1]
+
+
 def _split_think_tags(text: str) -> tuple[str, str]:
     """Separa bloques `<think>...</think>` del texto visible (DeepSeek-R1 y modelos razonadores locales)."""
     if "<think>" not in text.lower():

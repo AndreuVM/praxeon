@@ -77,6 +77,10 @@ class RunMissionRequest(BaseModel):
         None,
         description="Nivel de razonamiento interno del modelo ('off', 'low', 'medium', 'high'; None = valor por defecto del proveedor)",
     )
+    reasoning_escalation: bool | None = Field(
+        None,
+        description="Escala automáticamente un nivel de razonamiento tras un veto recuperable (REPLAN/ABSTAIN), con tope 1 por paso y reseteo tras éxito (None = según PRAXEON_REASONING_ESCALATION, activada por defecto)",
+    )
     api_key: str | None = Field(None, description="Clave de API opcional para el proveedor LLM")
     base_url: str | None = Field(None, description="URL base opcional para endpoints locales o personalizados")
     supervisor: str | None = Field("laya", description="Motor de supervisión ('laya', 'typesafe', 'cascade')")

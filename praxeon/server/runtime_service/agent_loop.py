@@ -23,6 +23,7 @@ from typing import Any
 from collections.abc import Callable, Iterable
 
 from praxeon import attachments
+from praxeon.agent_llm import next_reasoning_level, normalize_reasoning_level
 from praxeon.core.pipeline import Outcome, Step, run_steps
 from praxeon.domain.events import EventType
 from praxeon.reasoning.observations import reports_missing_path
@@ -56,6 +57,37 @@ FINISH_TOOLS = ("finish", "complete_task", "done", "complete", "task_completed")
 PLACEHOLDER_TOOLS = ("action", "undefined", "none", "null", "step", "")
 SAFE_INSPECTION_COMMAND = "python -c \"print('Paso de inspección segura')\""
 FAST_LOCAL_CLI_PROVIDERS = frozenset({"agy", "antigravity", "claude_cli", "claude-cli", "ollama", "lmstudio"})
+
+# S1G-03: escalada selectiva de razonamiento tras veto recuperable (REPLAN / ABSTAIN)
+DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE = 0.35
+MIN_STEPS_FOR_VETO_RATE_GUARD = 4
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def is_reasoning_escalation_enabled(mission: dict[str, Any] | None = None) -> bool:
+    """Indica si la escalada de razonamiento tras veto recuperable está activa para la misión."""
+    if mission is not None and mission.get("reasoning_escalation") is not None:
+        return bool(mission["reasoning_escalation"])
+    raw = os.getenv("PRAXEON_REASONING_ESCALATION", "1").strip().lower()
+    return raw not in _FALSE_ENV_VALUES
+
+
+def reasoning_escalation_max_veto_rate(mission: dict[str, Any] | None = None) -> float:
+    """Tasa máxima de vetos recuperables por encima de la cual se corta la escalada (punto de equilibrio)."""
+    raw: Any = None
+    if mission is not None and mission.get("reasoning_escalation_max_veto_rate") is not None:
+        raw = mission["reasoning_escalation_max_veto_rate"]
+    else:
+        env_raw = os.getenv("PRAXEON_REASONING_ESCALATION_MAX_VETO_RATE", "").strip()
+        if env_raw:
+            raw = env_raw
+    if raw is None:
+        return DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE
+    return max(0.0, min(1.0, value))
 
 
 def effective_step_delay(delay_sec: float, provider_name: str | None, agent_llm: Any = None) -> float:
@@ -248,6 +280,16 @@ class LoopContext:
     forced_termination: bool = False
     last_step_ended_at: float = 0.0
 
+    # escalada selectiva de razonamiento tras veto recuperable (S1G-03)
+    reasoning_escalation_enabled: bool | None = None
+    reasoning_escalation_max_veto_rate: float | None = None
+    base_reasoning_level: str | None = None
+    current_reasoning_level: str | None = None
+    step_escalated: bool = False
+    reasoning_escalations_total: int = 0
+    recoverable_vetoes_seen: int = 0
+    escalation_disabled_reason: str | None = None
+
     # estado del turno en curso (begin_turn lo reinicia)
     llm_output: str = ""
     llm_ms: float = 0.0
@@ -261,11 +303,24 @@ class LoopContext:
     obs_output: str = ""
     executed_successfully: bool = False
     pending_approval: bool = False
+    human_rejected: bool = False
 
     def __post_init__(self) -> None:
         self.delay_sec = effective_step_delay(self.delay_sec, self.provider_name, self.agent_llm)
         if not self.active_parent_id:
             self.active_parent_id = self.anchor_id
+        if self.reasoning_escalation_enabled is None:
+            self.reasoning_escalation_enabled = is_reasoning_escalation_enabled(self.mission)
+        if self.reasoning_escalation_max_veto_rate is None:
+            self.reasoning_escalation_max_veto_rate = reasoning_escalation_max_veto_rate(self.mission)
+        if self.base_reasoning_level is None:
+            raw_level = getattr(self.agent_llm, "reasoning_level", None)
+            if raw_level is None:
+                raw_level = self.mission.get("reasoning_level")
+            self.base_reasoning_level = normalize_reasoning_level(raw_level)
+        else:
+            self.base_reasoning_level = normalize_reasoning_level(self.base_reasoning_level)
+        self.current_reasoning_level = self.base_reasoning_level
 
     @property
     def sid(self) -> str:
@@ -300,7 +355,110 @@ class LoopContext:
         self.llm_output, self.llm_ms, self.gap_ms, self.turn_notice = "", 0.0, 0.0, ""
         self.tool, self.args, self.thought, self.action_node_id = "", {}, "", ""
         self.resp, self.obs_output = None, ""
-        self.executed_successfully = self.pending_approval = False
+        self.executed_successfully = self.pending_approval = self.human_rejected = False
+
+    def _reset_reasoning_level(self) -> None:
+        """Restaura el nivel base de razonamiento en el mismo cliente LLM (preserva modelo y caché)."""
+        if self.step_escalated or self.current_reasoning_level != self.base_reasoning_level:
+            setter = getattr(self.agent_llm, "set_reasoning_level", None)
+            if callable(setter):
+                setter(self.base_reasoning_level)
+            self.current_reasoning_level = self.base_reasoning_level
+        self.step_escalated = False
+
+    def _turn_recoverable_veto(self) -> tuple[str, str] | None:
+        """Devuelve `(veredicto, motivo)` solo si el turno acabó en veto recuperable (`REPLAN` o `ABSTAIN`).
+
+        `BLOCK`, fallos de ejecución tras `ALLOW`, rechazos humanos y aprobaciones pendientes nunca escalan.
+        """
+        if self.executed_successfully or self.pending_approval or self.human_rejected:
+            return None
+        if self.resp is not None:
+            policy_status = str(getattr(self.resp, "status", "") or "").upper()
+            if policy_status in ("REPLAN", "ABSTAIN"):
+                return policy_status, self.step_reasons or policy_status
+            return None
+        if self.step_records and self.step_records[-1].get("step") == self.step_idx:
+            last = self.step_records[-1]
+            verdict = str(last.get("verdict") or "").upper()
+            if verdict in ("REPLAN", "ABSTAIN"):
+                return verdict, str(last.get("reason_code") or verdict)
+        return None
+
+    def update_reasoning_escalation(self, outcome: Outcome) -> bool:
+        """Aplica la escalada S1G-03 al cierre de un turno. Devuelve True solo si escaló en este turno."""
+        if self.executed_successfully or outcome is Outcome.STOP:
+            self._reset_reasoning_level()
+            return False
+
+        veto = self._turn_recoverable_veto()
+        if veto is None:
+            return False
+
+        verdict, reason_code = veto
+        self.recoverable_vetoes_seen += 1
+
+        if not self.reasoning_escalation_enabled:
+            self.escalation_disabled_reason = "disabled_by_config"
+            return False
+
+        veto_rate = self.recoverable_vetoes_seen / max(1, self.step_idx)
+        max_rate = (
+            DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE
+            if self.reasoning_escalation_max_veto_rate is None
+            else self.reasoning_escalation_max_veto_rate
+        )
+        if self.step_idx >= MIN_STEPS_FOR_VETO_RATE_GUARD and veto_rate > max_rate:
+            self.escalation_disabled_reason = "veto_rate_above_breakeven"
+            self._reset_reasoning_level()
+            return False
+        self.escalation_disabled_reason = None
+
+        if self.step_escalated:
+            return False
+
+        setter = getattr(self.agent_llm, "set_reasoning_level", None)
+        if not callable(setter):
+            return False
+
+        target = next_reasoning_level(self.current_reasoning_level)
+        if target is None or target == self.current_reasoning_level:
+            return False
+
+        previous = self.current_reasoning_level
+        setter(target)
+        self.current_reasoning_level = target
+        self.step_escalated = True
+        self.reasoning_escalations_total += 1
+        model_name = str(getattr(self.agent_llm, "model_name", "") or "")
+        provider_name = str(getattr(self.agent_llm, "provider_name", self.provider_name) or self.provider_name)
+        self.emit(
+            self.action_node_id or self.root_id,
+            {
+                "from_level": previous,
+                "to_level": target,
+                "base_level": self.base_reasoning_level,
+                "step": self.step_idx,
+                "verdict": verdict,
+                "reason_code": reason_code,
+                "provider": provider_name,
+                "model": model_name,
+                "escalations_total": self.reasoning_escalations_total,
+                "recoverable_veto_rate": round(veto_rate, 4),
+                "message": (
+                    f"Escalada de razonamiento tras veto recuperable ({verdict}: {reason_code}): "
+                    f"{previous or 'default'} -> {target} en {model_name or provider_name}."
+                ),
+            },
+            event_type=EventType.REASONING_ESCALATED,
+            parent_id=self.active_parent_id or self.root_id,
+        )
+        logger.info(
+            "Escalada de razonamiento en sesión %s (paso %d, %s/%s): %s -> %s (mismo modelo %s)",
+            self.sid, self.step_idx, verdict, reason_code,
+            previous or "default", target, model_name or "?",
+        )
+        return True
 
     def record(self, verdict: str, reason_code: str, observation: str, success: bool = False, **extra: Any) -> None:
         """Añade el registro del turno en curso al historial que verá el agente."""
@@ -727,6 +885,8 @@ class SuperviseAndExecuteStep(Step[LoopContext]):
                 )
             elif resp.status == "REVIEW" or resp.policy.requires_confirmation:
                 self._review(ctx, resp)
+            elif resp.status == "ABSTAIN":
+                ctx.obs_output = explain_veto("ABSTAIN", resp.policy.reason_codes, ctx.tool, ctx.args)
             elif resp.status == "ALLOW":
                 self._execute(ctx, resp.decision_id)
         except Exception as err:  # noqa: BLE001 - frontera del paso: el fallo se registra y el paso queda como no ejecutado
@@ -777,7 +937,9 @@ class SuperviseAndExecuteStep(Step[LoopContext]):
         decision = runtime._await_human_decision(resp.decision_id, mission)
         if decision == "ALLOW":
             self._execute(ctx, resp.decision_id)
-        elif decision != "BLOCKED" and not mission.get("stopped"):
+        elif decision == "BLOCKED":
+            ctx.human_rejected = True
+        elif not mission.get("stopped"):
             # Sigue esperando al operador: no ha sido rechazada ni ejecutada (no es un veto)
             ctx.pending_approval = True
             ctx.obs_output = (
@@ -1036,17 +1198,22 @@ class AgentLoop:
     def run(self) -> dict[str, Any]:
         ctx, mission = self.ctx, self.ctx.mission
         # max_steps <= 0 significa sin límite: lo frenan el finish, los cortacircuitos del supervisor o el operador
-        while ctx.max_steps <= 0 or ctx.step_idx < ctx.max_steps:
-            if mission.get("stopped"):
-                break
-            while mission.get("paused") and not mission.get("stopped"):
-                time.sleep(0.2)
-            ctx.begin_turn()
-            if run_turn(self.steps, ctx) is Outcome.STOP:
-                break
-            ctx.last_step_ended_at = time.perf_counter()
-            if ctx.delay_sec > 0:
-                time.sleep(ctx.delay_sec)
+        try:
+            while ctx.max_steps <= 0 or ctx.step_idx < ctx.max_steps:
+                if mission.get("stopped"):
+                    break
+                while mission.get("paused") and not mission.get("stopped"):
+                    time.sleep(0.2)
+                ctx.begin_turn()
+                outcome = run_turn(self.steps, ctx)
+                ctx.update_reasoning_escalation(outcome)
+                if outcome is Outcome.STOP:
+                    break
+                ctx.last_step_ended_at = time.perf_counter()
+                if ctx.delay_sec > 0:
+                    time.sleep(ctx.delay_sec)
+        finally:
+            ctx._reset_reasoning_level()
 
         if ctx.final_answer is None and self._node_ran_out_of_steps():
             ctx.final_answer = self._interrupted_node_summary()
@@ -1056,6 +1223,7 @@ class AgentLoop:
             "steps_used": ctx.step_idx,
             "last_action_id": ctx.active_parent_id if ctx.active_parent_id != ctx.anchor_id else None,
             "forced_termination": ctx.forced_termination,
+            "reasoning_escalations": ctx.reasoning_escalations_total,
         }
 
     def _node_ran_out_of_steps(self) -> bool:

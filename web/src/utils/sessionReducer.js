@@ -71,6 +71,7 @@ export function describeEvent(ev, executionMode) {
     case 'agy.tools_enabled': return `[AGY] Herramientas activadas por el usuario${p?.actor ? ` (${p.actor})` : ''}: ${(p?.titles || p?.groups || []).join(', ')}. Las ejecuta agy sin la política de PRAXEON.`;
     case 'agy.tool_used': return `[AGY] Herramientas usadas: ${(p?.tools || []).map((t) => (t.detail ? `${t.name} (${t.detail})` : t.name)).join(', ') || 'ninguna'}${p?.denied ? ` · ${p.denied} bloqueada(s)` : ''}`;
     case 'agy.image_generated': return `[AGY] Imagen generada: ${p?.name || p?.rel_path}`;
+    case 'reasoning.escalated': return `[RAZONAMIENTO] Escalado ${p?.from_level || 'default'} → ${p?.to_level || '?'} tras ${p?.verdict || 'REPLAN'} (${p?.reason_code || 'veto recuperable'})`;
     default: return `[${evType}]`;
   }
 }
