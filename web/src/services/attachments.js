@@ -28,8 +28,13 @@ export async function fetchAttachmentLimits() {
 }
 
 /** Sube un archivo. Devuelve `{ rel_path, name, size, mime }` con el nombre ya saneado por el servidor. */
-export async function uploadAttachment(sessionId, file) {
-  const res = await authFetch(`${BASE}?session=${encodeURIComponent(sessionId || '')}&name=${encodeURIComponent(file.name)}`, {
+export async function uploadAttachment(sessionId, file, workspace = null) {
+  const q = new URLSearchParams({
+    session: sessionId || '',
+    name: file.name,
+  });
+  if (workspace) q.set('workspace', workspace);
+  const res = await authFetch(`${BASE}?${q.toString()}`, {
     method: 'POST',
     headers: { 'Content-Type': file.type || 'application/octet-stream' },
     body: file,

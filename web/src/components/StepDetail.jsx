@@ -62,7 +62,7 @@ const textLink = { background: 'none', border: 0, padding: 0, color: 'var(--mute
  * Detalle de un paso (pestaña «Paso» del cajón). Primero lo que decide: veredicto, acción, motivo y valores clave.
  * Evidencia, política y recibo quedan plegados (RD-D1).
  */
-export default function StepDetail({ decision = null, session = {}, title = '', onApprove, onReject, onExecute, nodeId = null, reasoning = null }) {
+export default function StepDetail({ decision = null, session = {}, title = '', onApprove, onReject, onExecute, nodeId = null, reasoning = null, readOnly = false }) {
   const [copied, setCopied] = useState(false);
   const [actionWrapped, setActionWrapped] = useState(true);
   const [actionExpanded, setActionExpanded] = useState(false);
@@ -289,6 +289,7 @@ export default function StepDetail({ decision = null, session = {}, title = '', 
       )}
 
       {/* Acciones del operador */}
+      {!readOnly && (
       <div>
         {capability.issued ? (
           <button type="button" onClick={() => onExecute?.(decisionId, capability)} className="btn btn-primary" style={{ width: '100%' }}>
@@ -327,6 +328,7 @@ export default function StepDetail({ decision = null, session = {}, title = '', 
           </button>
         )}
       </div>
+      )}
 
       {/* Evidencia, política y recibo: plegados por defecto */}
       <div style={{ borderTop: '1px solid var(--line)' }}>

@@ -10,12 +10,18 @@ const PARALLEL_UPLOADS = 3;                      // con hasta 50 archivos de 100
  * Adjuntos del mensaje que se está escribiendo (FE-005). Cada archivo se sube nada más añadirlo, así un error de tamaño o de
  * servidor se ve enseguida en su ficha. Estados de una ficha: `uploading`, `ready` (ya está en el workspace) y `error`.
  */
-export default function useAttachments(sessionId) {
+export default function useAttachments(sessionId, { workspace = null, remote = false } = {}) {
   const [items, setItems] = useState([]);
   const itemsRef = useRef([]);                       // la lista vigente, para decidir sobre ella sin esperar a un nuevo render
   const limits = useRef(null);
   const session = useRef(sessionId);
-  useLayoutEffect(() => { session.current = sessionId; });   // la sesión vigente en cada subida (cambia al abrir una conversación nueva)
+  const workspaceRef = useRef(workspace);
+  const remoteRef = useRef(remote);
+  useLayoutEffect(() => {
+    session.current = sessionId;
+    workspaceRef.current = workspace;
+    remoteRef.current = remote;
+  });   // la sesión y el workspace vigentes en cada subida
 
   const update = useCallback((fn) => {
     itemsRef.current = fn(itemsRef.current);
@@ -42,7 +48,7 @@ export default function useAttachments(sessionId) {
     const worker = async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
         try {
-          const saved = await uploadAttachment(session.current, next.file);
+          const saved = await uploadAttachment(session.current, next.file, workspaceRef.current);
           patch(next.id, { status: 'ready', name: saved.name, size: saved.size, rel_path: saved.rel_path, mime: saved.mime, kind: saved.kind || 'file', image: saved.image || null });
         } catch (err) {
           patch(next.id, { status: 'error', error: err.message || 'No se pudo subir el archivo.' });
@@ -52,11 +58,11 @@ export default function useAttachments(sessionId) {
     await Promise.all(Array.from({ length: Math.min(PARALLEL_UPLOADS, queue.length) }, worker));
   }, [patch, update]);
 
-  /** Quita la ficha; si el archivo ya estaba subido y no se envió, también se borra del workspace (mejor esfuerzo). */
+  /** Quita la ficha; si el archivo ya estaba subido y no se envió, también se borra del workspace (solo en escritorio local). */
   const remove = useCallback((id) => {
     const gone = itemsRef.current.find((it) => it.id === id);
     if (gone?.preview) URL.revokeObjectURL(gone.preview);
-    if (gone?.status === 'ready' && gone.rel_path) deleteWorkspaceEntry(gone.rel_path).catch(() => {});
+    if (!remoteRef.current && gone?.status === 'ready' && gone.rel_path) deleteWorkspaceEntry(gone.rel_path).catch(() => {});
     update((list) => list.filter((it) => it.id !== id));
   }, [update]);
 

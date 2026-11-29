@@ -31,3 +31,12 @@ if (splash) {
     setTimeout(() => splash.remove(), 500)
   }, wait)
 }
+
+// Registro del Service Worker PWA (solo fuera de la ventana nativa pywebview)
+if ('serviceWorker' in navigator && !window.pywebview) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+      // Fallo silencioso (p. ej. contexto sin TLS o sin permisos de SW)
+    })
+  })
+}

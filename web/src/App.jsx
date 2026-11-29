@@ -40,10 +40,117 @@ const SkillsView = React.lazy(() => import('./components/views/SkillsView'));
 const SecurityView = React.lazy(() => import('./components/views/SecurityView'));
 const SettingsView = React.lazy(() => import('./components/views/SettingsView'));
 const WorkflowsView = React.lazy(() => import('./components/views/WorkflowsView'));
+const RemoteApp = React.lazy(() => import('./components/remote/RemoteApp'));
+const RemotePairingView = React.lazy(() => import('./components/remote/RemotePairingView'));
 
 import * as api from './services/api';
+import { resolveAppShellMode } from './utils/remotePolicy';
 
 export default function App() {
+  const [authState, setAuthState] = useState('loading');
+  const [authMe, setAuthMe] = useState(null);
+  const [pausedDetail, setPausedDetail] = useState('');
+
+  const probeIdentity = useCallback(async () => {
+    setAuthState('loading');
+    const res = await api.fetchMe();
+    if (res.ok && res.data) {
+      setAuthMe(res.data);
+      setPausedDetail('');
+      setAuthState('authenticated');
+      return;
+    }
+    if (res.status === 503) {
+      setAuthMe(null);
+      setPausedDetail(res.detail || 'El acceso remoto está pausado desde el escritorio.');
+      setAuthState('paused');
+      return;
+    }
+    if (res.status === 401 || res.status === 403) {
+      setAuthMe(null);
+      setAuthState('unauthenticated');
+      return;
+    }
+    // Servidor inalcanzable: degradar igual que antes en escritorio
+    setAuthMe(null);
+    setAuthState('desktop-fallback');
+  }, []);
+
+  useEffect(() => {
+    probeIdentity();
+  }, [probeIdentity]);
+
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+  const search = typeof window !== 'undefined' ? window.location.search : '';
+  const hash = typeof window !== 'undefined' ? window.location.hash : '';
+
+  const shellMode = resolveAppShellMode({ authState, authMe, hostname, search, hash });
+
+  if (shellMode === 'loading') {
+    return (
+      <div className="remote-auth-shell">
+        <div style={{ color: 'var(--muted)', fontSize: 'var(--fs-ui)' }}>Conectando con PRAXEON…</div>
+      </div>
+    );
+  }
+
+  if (shellMode === 'remote-paused') {
+    return (
+      <div className="remote-auth-shell">
+        <div className="remote-card" style={{ maxWidth: '420px', width: '100%', gap: '14px', textAlign: 'center' }}>
+          <h1 style={{ fontSize: '18px', fontWeight: 600 }}>Acceso remoto pausado</h1>
+          <p style={{ color: 'var(--muted)', fontSize: 'var(--fs-ui)', lineHeight: 1.5 }}>
+            {pausedDetail || 'El operador ha pausado temporalmente el acceso remoto desde el escritorio.'}
+          </p>
+          <button type="button" className="btn btn-primary" style={{ width: '100%', minHeight: '44px' }} onClick={probeIdentity}>
+            Reintentar conexión
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ width: '100%', minHeight: '42px' }}
+            onClick={() => setAuthState('unauthenticated')}
+          >
+            Emparejar otro dispositivo
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (shellMode === 'remote-pair') {
+    return (
+      <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando emparejamiento…</div>}>
+        <RemotePairingView
+          onPaired={() => probeIdentity()}
+          onLocalKeyEntered={() => probeIdentity()}
+        />
+      </Suspense>
+    );
+  }
+
+  if (shellMode === 'remote-app') {
+    return (
+      <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando PRAXEON móvil…</div>}>
+        <RemoteApp
+          authMe={authMe}
+          onLoggedOut={() => {
+            setAuthMe(null);
+            setAuthState('unauthenticated');
+          }}
+          onRevoked={() => {
+            setAuthMe(null);
+            setAuthState('unauthenticated');
+          }}
+        />
+      </Suspense>
+    );
+  }
+
+  return <DesktopApp />;
+}
+
+function DesktopApp() {
   const [activeNav, setActiveNav] = useState('live');
   const [sessionsList, setSessionsList] = useState([]);
 

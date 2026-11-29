@@ -6,6 +6,7 @@
 
 const API_BASE = '/v1';
 const API_KEY_STORAGE_KEY = 'praxeon_api_key';
+const REMOTE_OPERATOR_TOKEN_KEY = 'praxeon_remote_operator_token';
 
 /**
  * Consume el token de sesión entregado por la app de escritorio en el fragmento (#token=...).
@@ -24,6 +25,9 @@ function consumeTokenFromHash() {
 }
 
 let inMemoryApiKey = (typeof window !== 'undefined' && window.__PRAXEON_API_KEY__) || consumeTokenFromHash() || null;
+let inMemoryRemoteOperatorToken = null;
+let remoteSessionActive = false;
+let inflightRemoteRefresh = null;
 
 /**
  * Almacén de sesión: la clave vive solo mientras la ventana/pestaña esté abierta (nunca en localStorage,
@@ -41,6 +45,7 @@ function purgeLegacyStoredKey() {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+      window.localStorage.removeItem(REMOTE_OPERATOR_TOKEN_KEY);
     }
   } catch {
     // Ignorar almacenamiento restringido
@@ -99,32 +104,217 @@ export function hasApiKey() {
 }
 
 /**
- * Envoltorio centralizado para peticiones HTTP con inyección automática de autenticación.
+ * Obtiene el token de operador remoto (X-Remote-Operator-Token, solo alcance 'total' para Full Access).
+ * Vive únicamente en memoria / sessionStorage, nunca en localStorage.
  */
-export async function authFetch(url, options = {}) {
-  const headers = new Headers(options.headers || {});
-  const key = getApiKey();
-  if (key) {
-    if (!headers.has('X-API-Key')) headers.set('X-API-Key', key);
-    if (!headers.has('Authorization')) headers.set('Authorization', `Bearer ${key}`);
-  }
-  if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
-    headers.set('Content-Type', 'application/json');
-  }
-
-  const res = await fetch(url, { ...options, headers });
-
-  // 401 = credencial ausente o inválida. Un 403 con clave ya enviada es un permiso denegado (no se arregla pidiendo la clave otra vez).
-  if (res.status === 401 || (res.status === 403 && !key)) {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('praxeon:unauthorized', {
-          detail: { url, status: res.status, timestamp: Date.now() },
-        })
-      );
+export function getRemoteOperatorToken() {
+  if (inMemoryRemoteOperatorToken) return inMemoryRemoteOperatorToken;
+  const store = sessionStore();
+  if (store) {
+    try {
+      return store.getItem(REMOTE_OPERATOR_TOKEN_KEY) || null;
+    } catch {
+      return null;
     }
   }
+  return null;
+}
+
+export function setRemoteOperatorToken(token) {
+  inMemoryRemoteOperatorToken = token ? String(token).trim() : null;
+  purgeLegacyStoredKey();
+  const store = sessionStore();
+  if (store) {
+    try {
+      if (inMemoryRemoteOperatorToken) {
+        store.setItem(REMOTE_OPERATOR_TOKEN_KEY, inMemoryRemoteOperatorToken);
+      } else {
+        store.removeItem(REMOTE_OPERATOR_TOKEN_KEY);
+      }
+    } catch {
+      // Ignorar fallos de cuota o almacenamiento restringido
+    }
+  }
+}
+
+export function clearRemoteOperatorToken() {
+  setRemoteOperatorToken(null);
+}
+
+export function isRemoteAuthActive() {
+  return remoteSessionActive;
+}
+
+export function setRemoteAuthActive(active) {
+  remoteSessionActive = Boolean(active);
+}
+
+export function _resetRemoteAuthStateForTests() {
+  inMemoryRemoteOperatorToken = null;
+  remoteSessionActive = false;
+  inflightRemoteRefresh = null;
+}
+
+function isAuthBootstrapOrRefreshUrl(url) {
+  const s = String(url || '');
+  return (
+    s.includes('/v1/remote/token/refresh') ||
+    s.includes('/v1/remote/pair/') ||
+    s.includes('/v1/remote/logout') ||
+    s.includes('/v1/auth/login') ||
+    s.includes('/v1/auth/refresh') ||
+    s.includes('/v1/auth/logout')
+  );
+}
+
+function dispatchWindowEvent(name, detail) {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(name, { detail }));
+  }
+}
+
+/**
+ * Refresco single-flight del JWT remoto: evita rotar dos veces en paralelo un refresh token de un solo uso.
+ * Devuelve { status: 'ok' | 'paused' | 'failed', response }.
+ */
+export async function refreshRemoteTokenSingleFlight() {
+  if (inflightRemoteRefresh) return inflightRemoteRefresh;
+  inflightRemoteRefresh = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/remote/token/refresh`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (res.ok) {
+        remoteSessionActive = true;
+        return { status: 'ok', response: res };
+      }
+      if (res.status === 503) {
+        return { status: 'paused', response: res };
+      }
+      return { status: 'failed', response: res };
+    } catch {
+      return { status: 'failed', response: null };
+    } finally {
+      inflightRemoteRefresh = null;
+    }
+  })();
+  return inflightRemoteRefresh;
+}
+
+/**
+ * Envoltorio centralizado para peticiones HTTP con inyección automática de autenticación,
+ * refresco transparente de JWT remoto en 401 y cabecera opt-in X-Remote-Operator-Token para Full Access.
+ */
+export async function authFetch(url, options = {}) {
+  const {
+    _skipRefresh = false,
+    includeRemoteOperatorToken = false,
+    remoteOperatorToken = null,
+    ...fetchOpts
+  } = options || {};
+
+  const buildHeaders = () => {
+    const headers = new Headers(fetchOpts.headers || {});
+    const key = getApiKey();
+    if (key) {
+      if (!headers.has('X-API-Key')) headers.set('X-API-Key', key);
+      if (!headers.has('Authorization')) headers.set('Authorization', `Bearer ${key}`);
+    }
+    if (remoteOperatorToken || includeRemoteOperatorToken) {
+      const opTok = remoteOperatorToken || getRemoteOperatorToken();
+      if (opTok && !headers.has('X-Remote-Operator-Token')) {
+        headers.set('X-Remote-Operator-Token', opTok);
+      }
+    }
+    if (!headers.has('Content-Type') && fetchOpts.body && typeof fetchOpts.body === 'string') {
+      headers.set('Content-Type', 'application/json');
+    }
+    return headers;
+  };
+
+  const requestInit = {
+    ...fetchOpts,
+    credentials: fetchOpts.credentials ?? 'same-origin',
+    headers: buildHeaders(),
+  };
+
+  let res = await fetch(url, requestInit);
+
+  // Refresco transparente de JWT remoto cuando caduca el access token (15 min) manteniendo cookies HttpOnly
+  if (
+    res.status === 401 &&
+    !_skipRefresh &&
+    !isAuthBootstrapOrRefreshUrl(url) &&
+    (remoteSessionActive || !getApiKey())
+  ) {
+    const refresh = await refreshRemoteTokenSingleFlight();
+    if (refresh.status === 'ok') {
+      res = await fetch(url, { ...requestInit, headers: buildHeaders() });
+    } else if (refresh.status === 'paused') {
+      dispatchWindowEvent('praxeon:remote-paused', { url, status: 503, timestamp: Date.now() });
+      return refresh.response || res;
+    } else if (remoteSessionActive) {
+      remoteSessionActive = false;
+      dispatchWindowEvent('praxeon:remote-revoked', { url, status: 401, timestamp: Date.now() });
+    }
+  }
+
+  if (res.status === 503 && (remoteSessionActive || String(url || '').includes('/v1/remote/'))) {
+    dispatchWindowEvent('praxeon:remote-paused', { url, status: 503, timestamp: Date.now() });
+  }
+
+  // 401 = credencial ausente o inválida. Un 403 con clave ya enviada es un permiso denegado (no se arregla pidiendo la clave otra vez).
+  if (res.status === 401 || (res.status === 403 && !getApiKey() && !remoteSessionActive)) {
+    dispatchWindowEvent('praxeon:unauthorized', {
+      url,
+      status: res.status,
+      timestamp: Date.now(),
+    });
+  }
   return res;
+}
+
+/**
+ * Consulta la identidad y el alcance actual (/v1/auth/me).
+ * Nunca lanza en 401/503 para que la app pueda enrutar entre escritorio, PWA remota y emparejamiento.
+ */
+export async function fetchMe() {
+  try {
+    const res = await authFetch(`${API_BASE}/auth/me`);
+    if (res.ok) {
+      const json = await res.json();
+      const data = json?.data || null;
+      if (data?.remote === true) setRemoteAuthActive(true);
+      return { ok: true, status: res.status, data };
+    }
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      detail = errJson?.detail || detail;
+    } catch { /* cuerpo no JSON */ }
+    return { ok: false, status: res.status, data: null, detail };
+  } catch (err) {
+    return { ok: false, status: 0, data: null, detail: err?.message || 'Sin conexión con el servidor' };
+  }
+}
+
+/**
+ * Lista de solo lectura de todos los workspaces conocidos (favoritos, recientes y activo).
+ */
+export async function fetchKnownWorkspaces() {
+  const res = await authFetch(`${API_BASE}/workspace/known`);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      detail = (await res.json()).detail || detail;
+    } catch { /* no JSON */ }
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  const json = await res.json();
+  return Array.isArray(json?.data) ? json.data : [];
 }
 
 export async function fetchHealth() {
@@ -147,9 +337,12 @@ export async function fetchMetrics() {
   }
 }
 
-export async function fetchSessions() {
+export async function fetchSessions(workspace = null) {
   try {
-    const res = await authFetch(`${API_BASE}/sessions`);
+    const url = workspace
+      ? `${API_BASE}/sessions?workspace=${encodeURIComponent(workspace)}`
+      : `${API_BASE}/sessions`;
+    const res = await authFetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } catch (err) {
@@ -229,10 +422,12 @@ export async function clearSessions(onlyCompleted = true, excludeSessionId = nul
   return await res.json();
 }
 
-export async function proposeAction(sessionId, proposal) {
+export async function proposeAction(sessionId, proposal, options = {}) {
   const res = await authFetch(`${API_BASE}/sessions/${sessionId}/actions`, {
     method: 'POST',
     body: JSON.stringify(proposal),
+    includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
+    remoteOperatorToken: options?.remoteOperatorToken || null,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();
@@ -273,7 +468,7 @@ export async function fetchSessionDecisions(sessionId) {
   }
 }
 
-export async function confirmDecision(decisionId, approved = true, reason = '', operatorId = 'operator_admin', role = 'operator') {
+export async function confirmDecision(decisionId, approved = true, reason = '', operatorId = 'operator_admin', role = 'operator', options = {}) {
   const res = await authFetch(`${API_BASE}/decisions/${decisionId}/confirm`, {
     method: 'POST',
     body: JSON.stringify({
@@ -282,6 +477,8 @@ export async function confirmDecision(decisionId, approved = true, reason = '', 
       operator_id: operatorId,
       role: role,
     }),
+    includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
+    remoteOperatorToken: options?.remoteOperatorToken || null,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();
@@ -300,7 +497,7 @@ export async function rejectDecision(decisionId, reason = 'Rechazado por operado
   return await res.json();
 }
 
-export async function executeDecision(decisionId, capability = null, operatorId = 'operator_admin', role = 'operator') {
+export async function executeDecision(decisionId, capability = null, operatorId = 'operator_admin', role = 'operator', options = {}) {
   const capToken = capability?.token || capability;
   const payload = {
     capability_token: capToken || undefined,
@@ -310,6 +507,8 @@ export async function executeDecision(decisionId, capability = null, operatorId 
   const res = await authFetch(`${API_BASE}/decisions/${decisionId}/execute`, {
     method: 'POST',
     body: JSON.stringify(payload),
+    includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
+    remoteOperatorToken: options?.remoteOperatorToken || null,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();
@@ -373,25 +572,29 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
   let ws = null;
   let isClosedManually = false;
   let reconnectTimer = null;
+  let backoffMs = 2000;
 
   async function connect() {
+    if (isClosedManually) return;
     try {
       const lastSeq = typeof getLastSequence === 'function' ? (getLastSequence() || 0) : (getLastSequence || 0);
       let wsUrl = `${protocol}//${window.location.host}/v1/sessions/${encodeURIComponent(sessionId)}/stream?after_sequence=${lastSeq}`;
 
-      const key = getApiKey();
-      if (key) {
-        // Obtener ticket efímero de un solo uso para no exponer la API Key maestra en URLs ni logs
+      // Siempre intentar ticket efímero ligado a (device_id, session_id):
+      // funciona tanto con API key local como con cookies HttpOnly remotas (y refresca JWT caducado vía authFetch)
+      if (getApiKey() || isRemoteAuthActive()) {
         const ticketData = await fetchWebSocketTicket(sessionId);
         if (ticketData && ticketData.ticket) {
           wsUrl += `&ticket=${encodeURIComponent(ticketData.ticket)}`;
         }
       }
 
+      if (isClosedManually) return;
       ws = new WebSocket(wsUrl);
       onStatusChange?.('connecting');
 
       ws.onopen = () => {
+        backoffMs = 2000;
         onStatusChange?.('connected');
         // Mensaje de inicialización / sync compatible con el servidor
         ws.send(JSON.stringify({ action: 'sync', after_sequence: lastSeq }));
@@ -411,15 +614,35 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
         onStatusChange?.('error');
       };
 
-      ws.onclose = () => {
-        onStatusChange?.('disconnected');
+      ws.onclose = (event) => {
+        const code = event?.code;
+        const reason = String(event?.reason || '');
+        const lowReason = reason.toLowerCase();
+        if (code === 1008 && lowReason.includes('revocad')) {
+          onStatusChange?.('revoked', { code, reason });
+          dispatchWindowEvent('praxeon:remote-revoked', { sessionId, code, reason, timestamp: Date.now() });
+          return;
+        }
+        if (code === 1008 && lowReason.includes('pausad')) {
+          onStatusChange?.('paused', { code, reason });
+          dispatchWindowEvent('praxeon:remote-paused', { sessionId, code, reason, timestamp: Date.now() });
+        } else {
+          onStatusChange?.('disconnected', { code, reason });
+        }
         if (!isClosedManually) {
-          reconnectTimer = setTimeout(connect, 3000);
+          const wait = backoffMs;
+          backoffMs = Math.min(15000, backoffMs * 2);
+          reconnectTimer = setTimeout(connect, wait);
         }
       };
     } catch (e) {
       console.warn('[WS Connection Failed]', e);
       onStatusChange?.('failed');
+      if (!isClosedManually) {
+        const wait = backoffMs;
+        backoffMs = Math.min(15000, backoffMs * 2);
+        reconnectTimer = setTimeout(connect, wait);
+      }
     }
   }
 
@@ -431,6 +654,19 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
         ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg));
       }
     },
+    reconnectNow: () => {
+      if (isClosedManually) return;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      backoffMs = 2000;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        try { ws.close(); } catch { /* noop */ }
+      } else {
+        connect();
+      }
+    },
     close: () => {
       isClosedManually = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -439,14 +675,17 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
   };
 }
 
-export async function runMission(missionConfig) {
+export async function runMission(missionConfig, options = {}) {
+  const isFullAccess = String(missionConfig?.execution_mode || '').toLowerCase() === 'full_access';
   const res = await authFetch(`${API_BASE}/sessions/run`, {
     method: 'POST',
     body: JSON.stringify(missionConfig),
+    includeRemoteOperatorToken: Boolean(isFullAccess || options?.includeRemoteOperatorToken),
+    remoteOperatorToken: options?.remoteOperatorToken || null,
   });
   if (!res.ok) {
     const body = await res.text();
-    if (res.status === 429) {                       // límite de misiones concurrentes (FE-008): el servidor ya explica qué hacer
+    if (res.status === 429 || res.status === 403 || res.status === 503) {
       let detail = body;
       try { detail = JSON.parse(body).detail || body; } catch { /* no es JSON */ }
       throw new Error(String(detail));
@@ -583,20 +822,30 @@ export async function getWorkflowExecution(executionId) {
   return await res.json();
 }
 
-export async function approveExecutionNode(executionId, nodeId, approved = true, comment = '') {
+export async function approveExecutionNode(executionId, nodeId, approved = true, comment = '', options = {}) {
   const res = await authFetch(
     `${API_BASE}/workflows/executions/${encodeURIComponent(executionId)}/nodes/${encodeURIComponent(nodeId)}/approve`,
-    { method: 'POST', body: JSON.stringify({ approved, comment }) }
+    {
+      method: 'POST',
+      body: JSON.stringify({ approved, comment }),
+      includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
+      remoteOperatorToken: options?.remoteOperatorToken || null,
+    }
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();
 }
 
 // Decisión del operador sobre un nodo fallido: 'retry' | 'skip' | 'abort'
-export async function resolveFailedNode(executionId, nodeId, action) {
+export async function resolveFailedNode(executionId, nodeId, action, options = {}) {
   const res = await authFetch(
     `${API_BASE}/workflows/executions/${encodeURIComponent(executionId)}/nodes/${encodeURIComponent(nodeId)}/resolve`,
-    { method: 'POST', body: JSON.stringify({ action }) }
+    {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+      includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
+      remoteOperatorToken: options?.remoteOperatorToken || null,
+    }
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();

@@ -1,6 +1,7 @@
 """Punto de entrada y configuración de la aplicación FastAPI de PRAXEON 1.0 (praxeon/server/app.py)."""
 
 import argparse
+import mimetypes
 import os
 import secrets
 from typing import Any
@@ -143,6 +144,8 @@ def create_app(
 
     if target_static_dir:
         from fastapi.staticfiles import StaticFiles
+
+        mimetypes.add_type("application/manifest+json", ".webmanifest")
 
         class FrontendFiles(StaticFiles):
             """Interfaz web con caché correcta.

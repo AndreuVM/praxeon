@@ -111,7 +111,10 @@ export class AgentSession {
     this.stream = this.deps.api.createWebSocketStream(
       wanted,
       (msg) => this.onMessage(msg),
-      (status) => { if (status === 'connected') this.deps.onRuntimeActive?.(true); },
+      (status, detail) => {
+        if (status === 'connected') this.deps.onRuntimeActive?.(true);
+        this.deps.onWsStatus?.(status, detail);
+      },
       () => this.state.maxSeq,
     );
   }
@@ -158,6 +161,7 @@ export class AgentSession {
     goal, execution_mode, autonomous = false, allow_unattended_execution = false, full_access_confirmed = false, llm_provider, llm_model,
     reasoning_level, decision_model, supervisor, max_steps, llm_failure_policy, api_key, base_url, workspace_root, chat_history, workflow_id, attachments,
     agy_tools, agy_tools_ack, agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
+    remote_operator_token,
   }) {
     const { api, chats } = this.deps;
     this.batch(() => {
@@ -177,12 +181,15 @@ export class AgentSession {
     if (!decision_model && supervisor === 'cascade') decision_model = this.deps.buildCascade();
 
     try {
-      const res = await api.runMission({
+      const missionPayload = {
         goal, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, reasoning_level, decision_model,
         api_key, base_url, supervisor: decision_model?.provider || supervisor, max_steps, llm_failure_policy, step_delay_ms: 1000,
         workspace_root, chat_history, workflow_id, attachments, agy_tools, agy_tools_ack,
         agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
-      });
+      };
+      const res = remote_operator_token
+        ? await api.runMission(missionPayload, { includeRemoteOperatorToken: true, remoteOperatorToken: remote_operator_token })
+        : await api.runMission(missionPayload);
       if (!res?.data) return;
 
       const sid = res.data.session_id;
@@ -206,6 +213,7 @@ export class AgentSession {
           status: 'Active',
           agent: 'CodingAgent',
           goal,
+          workspace_root: res.data.workspace_root || workspace_root || null,
           execution_mode: res.data.execution_mode || execution_mode || 'local_restricted',
           autonomous: Boolean(autonomous || res.data.autonomous),
           isAutonomous: Boolean(autonomous || res.data.autonomous),
@@ -350,6 +358,7 @@ export class AgentSession {
           status: d.status || 'Active',
           agent: d.agent_name || 'CodingAgent',
           agent_name: d.agent_name || 'CodingAgent',
+          workspace_root: d.workspace_root || d.working_directory || d.metadata?.workspace_root || null,
           execution_mode: d.execution_mode || 'local_restricted',
           metrics: {
             totalDecisions: summary.total_decisions || 0,
@@ -540,14 +549,18 @@ export class AgentSession {
     }
   }
 
-  async approve(decisionId, nodeId = this.state.selectedNodeId) {
+  async approve(decisionId, nodeId = this.state.selectedNodeId, options = null) {
     try {
-      await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator');
+      if (options && Object.keys(options).length > 0) {
+        await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator', options);
+      } else {
+        await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator');
+      }
     } catch (e) {
       // Si el servidor no registró la aprobación, la misión sigue esperando: no se muestra como aprobada
       console.warn('Backend approval call error:', e);
       this.deps.notify(`No se pudo registrar la aprobación: ${e?.message || e}`);
-      return;
+      return false;
     }
     this.batch(() => {
       this.setDecisionsMap((prev) => {
@@ -567,6 +580,7 @@ export class AgentSession {
       this.setSession((prev) => ({ ...prev, metrics: { ...prev.metrics, allowed: prev.metrics.allowed + 1, review: Math.max(0, prev.metrics.review - 1) } }));
       this.log('INFO', `Decisión #${decisionId} autorizada por el operador.`);
     });
+    return true;
   }
 
   async reject(decisionId, customReason, nodeId = this.state.selectedNodeId) {
@@ -591,9 +605,11 @@ export class AgentSession {
     });
   }
 
-  async execute(decisionId, capability) {
+  async execute(decisionId, capability, options = null) {
     try {
-      const res = await this.deps.api.executeDecision(decisionId, capability?.token);
+      const res = options && Object.keys(options).length > 0
+        ? await this.deps.api.executeDecision(decisionId, capability?.token, 'operator_admin', 'operator', options)
+        : await this.deps.api.executeDecision(decisionId, capability?.token);
       this.log(res?.data?.success ? 'INFO' : 'ERROR', `Ejecución en el sandbox terminada (${res?.data?.execution_time_ms || 12} ms): ${res?.data?.output || 'correcta'}`);
     } catch (e) {
       this.log('ERROR', `La ejecución falló: ${e.message}`);
