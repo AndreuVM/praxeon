@@ -12,13 +12,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from praxeon.server.auth_deps import (
     INVALID_CREDENTIALS,
     REMOTE_PAUSED_DETAIL,
     get_remote_device_service,
+    get_remote_security_guard,
     require_local_operator,
 )
 from praxeon.server.schemas.common import APIResponse
@@ -31,6 +32,7 @@ from praxeon.server.services.remote_devices import (
     RemoteScope,
     RemoteTokenPair,
 )
+from praxeon.server.services.remote_security import RemoteSecurityGuard, rate_limit_client_key
 from praxeon.server.websocket import ws_manager
 
 router = APIRouter(prefix="/v1/remote", tags=["Remote"])
@@ -145,10 +147,20 @@ def complete_pairing(
     request: Request,
     response: Response,
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
 ) -> APIResponse[dict[str, Any]]:
     """Canjea un reto QR/manual válido por credenciales persistentes del dispositivo móvil."""
     if remote_devices.is_paused:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
+
+    client_key = rate_limit_client_key(request)
+    allowed, retry_after = remote_guard.check_pairing(client_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos de emparejamiento. Bloqueo temporal activo.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     pair_id = (req.pair_id or "").strip()
     pair_secret = (req.pair_secret or "").strip()
@@ -164,12 +176,14 @@ def complete_pairing(
             device_name=req.device_name,
         )
     except ValueError as exc:
+        remote_guard.record_pairing(client_key, success=False)
         logger.info("Intento de emparejamiento remoto rechazado: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Código de emparejamiento inválido o caducado.",
         ) from exc
 
+    remote_guard.record_pairing(client_key, success=True)
     token_pair = RemoteTokenPair(**paired["tokens"])
     _set_remote_cookies(response, token_pair, secure=_is_secure_request(request))
     return APIResponse(data=paired)
@@ -182,14 +196,25 @@ def refresh_remote_token(
     req: RemoteRefreshRequest | None = None,
     praxeon_refresh_token: str | None = Cookie(None, alias=AuthService.COOKIE_REFRESH_NAME),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
 ) -> APIResponse[dict[str, Any]]:
     """Rota estrictamente el refresh token de un dispositivo remoto y emite un nuevo par de tokens."""
     if remote_devices.is_paused:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
 
+    client_key = rate_limit_client_key(request)
+    allowed, retry_after = remote_guard.check_auth(client_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos de renovación remota. Inténtalo más tarde.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     cookie_token = praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
     token = (req.refresh_token if req and req.refresh_token else None) or cookie_token
     if not token:
+        remote_guard.record_auth(client_key, success=False)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token remoto no proporcionado.",
@@ -197,6 +222,7 @@ def refresh_remote_token(
     try:
         device, new_tokens = remote_devices.refresh_device_tokens(token)
     except ValueError as exc:
+        remote_guard.record_auth(client_key, success=False)
         _clear_remote_cookies(response)
         logger.info("Refresh token remoto rechazado: %s", exc)
         raise HTTPException(
@@ -204,6 +230,7 @@ def refresh_remote_token(
             detail=INVALID_CREDENTIALS,
         ) from exc
 
+    remote_guard.record_auth(client_key, success=True)
     _set_remote_cookies(response, new_tokens, secure=_is_secure_request(request))
     return APIResponse(data={"device": device, "tokens": new_tokens.model_dump()})
 
@@ -308,3 +335,13 @@ def resume_remote_access(
     """Reanuda el acceso remoto previamente pausado desde el escritorio local."""
     remote_devices.set_paused(False)
     return APIResponse(data={"paused": False})
+
+
+@router.get("/audit", response_model=APIResponse[list[dict[str, Any]]])
+def list_remote_audit(
+    limit: int = Query(default=100, ge=1, le=500),
+    _local: TenantContext = Depends(require_local_operator),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
+) -> APIResponse[list[dict[str, Any]]]:
+    """Devuelve las entradas recientes de auditoría remota (sin tokens ni payloads; solo escritorio local)."""
+    return APIResponse(data=remote_guard.audit.read_recent(limit=limit))

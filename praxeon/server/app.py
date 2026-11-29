@@ -13,6 +13,7 @@ from praxeon import __version__
 from praxeon.env import env_setting
 from praxeon.runtime.keys import production_keys_problem
 from praxeon.server.host_guard import HostGuardMiddleware, configured_hosts
+from praxeon.server.remote_middleware import RemoteSecurityMiddleware
 from praxeon.server.routes import api_router
 from praxeon.server.websocket import ws_router
 
@@ -94,9 +95,10 @@ def create_app(
 
     is_prod = (prof == "production")
     cors_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] if is_prod else ["*"]
-    cors_headers = ["Authorization", "X-API-Key", "Content-Type", "Accept"] if is_prod else ["*"]
+    cors_headers = ["Authorization", "X-API-Key", "X-Remote-Operator-Token", "Content-Type", "Accept"] if is_prod else ["*"]
 
-    app.add_middleware(HostGuardMiddleware)      # la última en añadirse es la primera en ejecutarse: antes que CORS y las rutas
+    # Orden de ejecución (LIFO en Starlette): HostGuard -> CORS -> RemoteSecurityMiddleware -> rutas
+    app.add_middleware(RemoteSecurityMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
@@ -104,6 +106,7 @@ def create_app(
         allow_methods=cors_methods,
         allow_headers=cors_headers,
     )
+    app.add_middleware(HostGuardMiddleware)
 
     # Registrar routers REST y WebSocket
     app.include_router(api_router)
@@ -200,6 +203,21 @@ def validate_network_binding(host: str) -> None:
             )
 
 
+def tls_exposure_warning(host: str) -> str | None:
+    """Devuelve un aviso si se expone el servidor en red sin declarar terminación TLS delante (RM-002)."""
+    loopback_hosts = {"127.0.0.1", "localhost", "::1", "testclient"}
+    normalized_host = (host or "").lower().strip()
+    if normalized_host in loopback_hosts:
+        return None
+    if os.environ.get("PRAXEON_TLS_TERMINATED", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    return (
+        f"AVISO TLS: PRAXEON escucha HTTP plano en '{host}'. Coloca TLS delante (Tailscale Serve, Caddy/nginx HTTPS "
+        "o túnel WireGuard/Cloudflare) y activa PRAXEON_TLS_TERMINATED=1 (y opcionalmente PRAXEON_REQUIRE_TLS=1) "
+        "para que las cookies lleven Secure y las credenciales no viajen en claro."
+    )
+
+
 def ensure_local_token(host: str) -> str | None:
     """En local sin PRAXEON_API_KEY se genera un token aleatorio por arranque (como la app de escritorio) y se devuelve para
     mostrarlo. Se desactiva con PRAXEON_ALLOW_INSECURE_DEV=1 (modo antiguo: loopback sin autenticación)."""
@@ -221,6 +239,10 @@ def start() -> None:
     args = parser.parse_args()
 
     validate_network_binding(args.host)
+    tls_warn = tls_exposure_warning(args.host)
+    if tls_warn:
+        logger.warning("%s", tls_warn)
+        print(f"[PRAXEON] {tls_warn}")
     token = ensure_local_token(args.host)
     print(f"[PRAXEON] Web Server iniciando en http://{args.host}:{args.port}")
     if token:
@@ -242,6 +264,10 @@ def launch_web() -> None:
     args = parser.parse_args()
 
     validate_network_binding(args.host)
+    tls_warn = tls_exposure_warning(args.host)
+    if tls_warn:
+        logger.warning("%s", tls_warn)
+        print(f"[PRAXEON] {tls_warn}")
     token = ensure_local_token(args.host)
     url = f"http://{args.host}:{args.port}"
     open_url = f"{url}/#token={token}" if token else url      # el fragmento no viaja al servidor ni queda en sus logs

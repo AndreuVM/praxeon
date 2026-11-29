@@ -51,6 +51,7 @@ from praxeon.server.services import (
     ExecutionService,
     MissionService,
     RemoteDeviceService,
+    RemoteSecurityGuard,
     SessionService,
     WorkflowService,
     generate_goal_tailored_steps,
@@ -159,6 +160,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         # Servicios de dominio
         self.auth_service = c.auth_service
         self.remote_devices = c.remote_devices
+        self.remote_security = c.remote_security
         self.session_service = c.session_service
         self.agent_service = c.agent_service
         self.workflow_service = c.workflow_service
@@ -294,6 +296,10 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
     def get_remote_device_service(self) -> RemoteDeviceService:
         """Retorna el servicio persistente de dispositivos remotos y emparejamiento."""
         return self.remote_devices
+
+    def get_remote_security_guard(self) -> RemoteSecurityGuard:
+        """Retorna el controlador de límites de tasa, bloqueos temporales y auditoría remota."""
+        return self.remote_security
 
     def get_session_service(self) -> SessionService:
         """Retorna el servicio de sesiones y checkpoints."""

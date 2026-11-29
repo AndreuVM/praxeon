@@ -50,6 +50,7 @@ from praxeon.server.services import (
     ExecutionService,
     MissionService,
     RemoteDeviceService,
+    RemoteSecurityGuard,
     SessionService,
     WorkflowService,
 )
@@ -100,6 +101,7 @@ class RuntimeComponents:
     adaptive_runtime: AdaptiveAgentRuntime
     auth_service: AuthService
     remote_devices: RemoteDeviceService
+    remote_security: RemoteSecurityGuard
     session_service: SessionService
     agent_service: AgentService
     workflow_service: WorkflowService
@@ -236,6 +238,7 @@ def build_components(
         adaptive_runtime=adaptive,
         auth_service=AuthService(revocation_db_path=db("auth_revocations.db")),
         remote_devices=RemoteDeviceService(db_path=db("remote_devices.db")),
+        remote_security=RemoteSecurityGuard(audit_log_path=db("remote_audit.jsonl")),
         session_service=SessionService(event_bus=bus, state_store=states),
         agent_service=AgentService(registry=agents, router=router, bus=agents_bus),
         workflow_service=WorkflowService(event_bus=bus, agent_bus=agents_bus, editor_service=editor, persistence_store=persistence),

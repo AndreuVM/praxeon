@@ -28,6 +28,7 @@ from praxeon.server.services.remote_devices import (
     RemoteDeviceService,
     is_remote_jwt,
 )
+from praxeon.server.services.remote_security import RemoteSecurityGuard
 
 logger = logging.getLogger("praxeon.server.dependencies")
 
@@ -181,6 +182,11 @@ def get_auth_service(runtime: RuntimeApplicationService = Depends(get_runtime_se
 def get_remote_device_service(runtime: RuntimeApplicationService = Depends(get_runtime_service)) -> RemoteDeviceService:
     """Dependency para inyectar la instancia de RemoteDeviceService del runtime."""
     return runtime.get_remote_device_service()
+
+
+def get_remote_security_guard(runtime: RuntimeApplicationService = Depends(get_runtime_service)) -> RemoteSecurityGuard:
+    """Dependency para inyectar el controlador de límites de tasa y auditoría remota del runtime."""
+    return runtime.get_remote_security_guard()
 
 
 def _tenant_from_remote_context(ctx: RemoteDeviceContext) -> TenantContext:

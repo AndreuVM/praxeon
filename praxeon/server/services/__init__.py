@@ -10,6 +10,7 @@ from praxeon.server.services.remote_devices import (
     RemoteDeviceService,
     RemoteScope,
 )
+from praxeon.server.services.remote_security import RemoteSecurityGuard
 from praxeon.server.services.session_service import SessionService
 from praxeon.server.services.workflow_service import WorkflowService
 
@@ -22,6 +23,7 @@ __all__ = [
     "RemoteDeviceContext",
     "RemoteDeviceService",
     "RemoteScope",
+    "RemoteSecurityGuard",
     "SessionService",
     "WorkflowService",
     "generate_goal_tailored_steps",

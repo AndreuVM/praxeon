@@ -327,13 +327,44 @@ async def websocket_session_stream(
         expected_key = os.environ.get("PRAXEON_API_KEY")
         is_authenticated = False
 
-        # A. Ticket efímero de un solo uso (Previene fuga de clave maestra en URLs/logs)
+        # A. Ticket efímero de un solo uso (ligado a (device_id, session_id); previene fuga de clave en URLs/logs)
         if req_ticket:
             ticket_info = await consume_ws_ticket_info(req_ticket, session_id)
             if ticket_info is not None:
                 t_dev_id = ticket_info.get("device_id")
                 t_remote = bool(ticket_info.get("is_remote"))
                 if t_dev_id:
+                    # Comprobación estricta de device-binding: si también llegó un JWT remoto de otro dispositivo, rechazar
+                    presented_jwt = (
+                        hdr_token
+                        if (hdr_token and hdr_token.count(".") == 2 and is_remote_jwt(hdr_token))
+                        else (cookie_tok if (cookie_tok and cookie_tok.count(".") == 2 and is_remote_jwt(cookie_tok)) else None)
+                    )
+                    if presented_jwt:
+                        try:
+                            presented_ctx = remote_devices.authenticate_device_jwt(presented_jwt)
+                            if presented_ctx.device_id != str(t_dev_id):
+                                service.get_remote_security_guard().audit.record(
+                                    method="WS",
+                                    path=f"/v1/sessions/{session_id}/stream",
+                                    status=403,
+                                    device_id=presented_ctx.device_id,
+                                    device_name=presented_ctx.device_name,
+                                    scope=presented_ctx.scope.value,
+                                    session_id=session_id,
+                                    outcome="denied",
+                                )
+                                await websocket.close(
+                                    code=WS_1008_POLICY_VIOLATION,
+                                    reason="Ticket WebSocket no corresponde a este dispositivo.",
+                                )
+                                return
+                        except ValueError:
+                            await websocket.close(
+                                code=WS_1008_POLICY_VIOLATION,
+                                reason="Credencial remota invalida junto al ticket WebSocket.",
+                            )
+                            return
                     if remote_devices.is_paused:
                         await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=REMOTE_PAUSED_DETAIL)
                         return
@@ -406,6 +437,19 @@ async def websocket_session_stream(
             return
 
     await ws_manager.connect(session_id, websocket, device_id=ws_device_id, is_remote=ws_is_remote)
+    if ws_is_remote:
+        dev_info = remote_devices.get_device(ws_device_id) if ws_device_id else None
+        service.get_remote_security_guard().audit.record(
+            method="WS",
+            path=f"/v1/sessions/{session_id}/stream",
+            status=101,
+            device_id=ws_device_id,
+            device_name=str(dev_info["name"]) if dev_info else None,
+            scope=str(dev_info["scope"]) if dev_info else None,
+            transport=injected.transport if injected is not None else "vpn_direct",
+            session_id=session_id,
+            outcome="allowed",
+        )
 
 
     queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1000)

@@ -241,6 +241,11 @@ def run_mission(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if request is not None:
+        request.state.audit_workspace = resolved_ws
+        request.state.audit_execution_mode = req.execution_mode
+        request.state.audit_session_id = str(meta["session_id"])
+
     if remote_ctx is not None and needs_total:
         emit_remote_full_access_activity(
             service,
@@ -271,6 +276,10 @@ def pause_mission(
     ok = service.pause_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if request is not None:
+        request.state.audit_workspace = ws
+        request.state.audit_execution_mode = "full_access" if is_fa else None
+        request.state.audit_session_id = session_id
     if remote_ctx is not None and is_fa:
         emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Pausó sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Paused"})
@@ -291,6 +300,10 @@ def resume_mission(
     ok = service.resume_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if request is not None:
+        request.state.audit_workspace = ws
+        request.state.audit_execution_mode = "full_access" if is_fa else None
+        request.state.audit_session_id = session_id
     if remote_ctx is not None and is_fa:
         emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Reanudó sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Resumed"})
@@ -311,6 +324,10 @@ def stop_mission(
     ok = service.stop_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if request is not None:
+        request.state.audit_workspace = ws
+        request.state.audit_execution_mode = "full_access" if is_fa else None
+        request.state.audit_session_id = session_id
     if remote_ctx is not None and is_fa:
         emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Detuvo sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Stopped"})
@@ -344,6 +361,10 @@ def rollback_session(
             culprit_tool=culprit_tool,
             reason=reason,
         )
+        if request is not None:
+            request.state.audit_workspace = ws
+            request.state.audit_execution_mode = "full_access" if is_fa else None
+            request.state.audit_session_id = session_id
         if remote_ctx is not None and is_fa:
             emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Revirtió sesión Full Access", workspace=ws)
         return APIResponse(data=res)
@@ -425,6 +446,10 @@ def create_session(
         execution_mode=req.execution_mode,
         metadata=metadata,
     )
+    if request is not None:
+        request.state.audit_workspace = resolved_ws
+        request.state.audit_execution_mode = req.execution_mode
+        request.state.audit_session_id = str(meta["session_id"])
     if remote_ctx is not None and is_fa:
         emit_remote_full_access_activity(
             service,
@@ -491,6 +516,10 @@ def propose_action(
     )
     try:
         decision_resp = service.propose_action(session_id, proposal)
+        if request is not None:
+            request.state.audit_workspace = ws
+            request.state.audit_execution_mode = "full_access" if is_fa else None
+            request.state.audit_session_id = session_id
         if remote_ctx is not None and is_fa:
             emit_remote_full_access_activity(
                 service,

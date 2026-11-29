@@ -12,13 +12,21 @@ from typing import Any
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from praxeon.server.auth_deps import INVALID_CREDENTIALS, get_auth_service, get_current_tenant, is_auth_required
+from praxeon.server.auth_deps import (
+    INVALID_CREDENTIALS,
+    effective_client_host,
+    get_auth_service,
+    get_current_tenant,
+    get_remote_security_guard,
+    is_auth_required,
+)
 from praxeon.server.services.auth_service import (
     AuthService,
     Role,
     TenantContext,
     TokenPair,
 )
+from praxeon.server.services.remote_security import RemoteSecurityGuard, rate_limit_client_key
 
 auth_router = APIRouter(prefix="/v1/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -79,18 +87,29 @@ def login(
     request: Request,
     response: Response,
     auth_service: AuthService = Depends(get_auth_service),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
 ) -> dict[str, Any]:
     """Inicia sesión emitiendo un par de tokens JWT (HS256) y cookies HttpOnly."""
+    client_key = rate_limit_client_key(request)
+    allowed, retry_after = remote_guard.check_auth(client_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos de autenticación. Inténtalo más tarde.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     # La credencial es obligatoria siempre que haya una clave configurada (nunca se omite la verificación).
     if auth_service.get_configured_api_key():
         if not req.api_key or not auth_service.verify_api_key(req.api_key):
+            remote_guard.record_auth(client_key, success=False)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=INVALID_CREDENTIALS,
             )
     elif is_auth_required(
         profile=getattr(request.app.state, "security_profile", None),
-        client_host=request.client.host if request.client else None,
+        client_host=effective_client_host(request),
     ):
         # Autenticación exigida pero sin clave configurada: no se emiten tokens (fail-closed).
         raise HTTPException(
@@ -98,6 +117,7 @@ def login(
             detail="Servidor sin credencial configurada: no se pueden emitir tokens.",
         )
 
+    remote_guard.record_auth(client_key, success=True)
     tokens = auth_service.issue_token_pair(
         tenant_id=req.tenant_id,
         user_id=req.user_id,
@@ -124,11 +144,22 @@ def refresh_token(
     req: RefreshRequest | None = None,
     praxeon_refresh_token: str | None = Cookie(None, alias=AuthService.COOKIE_REFRESH_NAME),
     auth_service: AuthService = Depends(get_auth_service),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
 ) -> dict[str, Any]:
     """Rota el refresh token y emite un nuevo par de tokens."""
+    client_key = rate_limit_client_key(request)
+    allowed, retry_after = remote_guard.check_auth(client_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos de renovación de sesión. Inténtalo más tarde.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     cookie_token = praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
     token = (req.refresh_token if req and req.refresh_token else None) or cookie_token
     if not token:
+        remote_guard.record_auth(client_key, success=False)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token no proporcionado (ni en body ni en cookie HttpOnly).",
@@ -137,6 +168,7 @@ def refresh_token(
     try:
         new_tokens = auth_service.refresh_token_pair(token)
     except ValueError as e:
+        remote_guard.record_auth(client_key, success=False)
         _clear_auth_cookies(response)
         logger.info("Refresh token rechazado: %s", e)
         raise HTTPException(
@@ -144,6 +176,7 @@ def refresh_token(
             detail=INVALID_CREDENTIALS,
         ) from e
 
+    remote_guard.record_auth(client_key, success=True)
     _set_auth_cookies(response, new_tokens, secure=_is_secure_request(request))
 
     return {
