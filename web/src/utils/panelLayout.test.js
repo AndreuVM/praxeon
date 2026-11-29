@@ -90,12 +90,24 @@ describe('qué se ve', () => {
 
 describe('sanitize', () => {
   it('lo no válido da el panel principal', () => {
-    for (const raw of [null, undefined, 5, 'x', {}, { panels: 'no' }]) expect(sanitize(raw)).toEqual({ panels: [{ id: 'main', sessionId: null, config: {} }], focusedId: 'main' });
+    for (const raw of [null, undefined, 5, 'x', {}, { panels: 'no' }]) expect(sanitize(raw)).toEqual({ panels: [{ id: 'main', chatId: null, sessionId: null, config: {} }], focusedId: 'main' });
   });
-  it('descarta ids raros y duplicados, añade el principal si falta y limpia sesiones inválidas', () => {
-    const s = sanitize({ panels: [{ id: 'p2', sessionId: 'abc' }, { id: 'p2', sessionId: 'otra' }, { id: '../x' }, { id: 'p3', sessionId: 'ready' }, { id: 'p4', sessionId: 5 }, null], focusedId: 'p9' });
-    expect(s.panels.map((p) => p.id)).toEqual(['main', 'p2', 'p3', 'p4']);
-    expect(s.panels.map((p) => p.sessionId)).toEqual([null, 'abc', null, null]);
+  it('descarta ids raros y duplicados, añade el principal si falta y limpia sesiones y chatId inválidos', () => {
+    const s = sanitize({
+      panels: [
+        { id: 'p2', chatId: ' c-panel2 ', sessionId: 'abc' },
+        { id: 'p2', chatId: 'c-dup', sessionId: 'otra' },
+        { id: '../x', chatId: 'c-bad' },
+        { id: 'p3', chatId: '   ', sessionId: 'ready' },
+        { id: 'p4', chatId: 'c'.repeat(200), sessionId: 5 },
+        { id: 'p5', chatId: 42, sessionId: null },
+        null,
+      ],
+      focusedId: 'p9',
+    });
+    expect(s.panels.map((p) => p.id)).toEqual(['main', 'p2', 'p3', 'p4', 'p5']);
+    expect(s.panels.map((p) => p.chatId)).toEqual([null, 'c-panel2', null, null, null]);
+    expect(s.panels.map((p) => p.sessionId)).toEqual([null, 'abc', null, null, null]);
     expect(s.panels.every((p) => typeof p.config === 'object')).toBe(true);
     expect(s.focusedId).toBe('main');
   });
@@ -123,13 +135,25 @@ describe('configuración guardada de cada panel (FE-011)', () => {
 });
 
 describe('almacén por workspace', () => {
-  it('guarda y recupera la disposición de cada workspace sin mezclar', () => {
+  it('guarda y recupera la disposición de cada workspace (con chatId) sin mezclar', () => {
     const store = createLayoutStore(memory());
-    store.save('/w/a', { panels: [{ id: 'main', sessionId: 's1', config: { llmProvider: 'groq' } }, { id: 'p2', sessionId: 's2', config: { llmProvider: 'ollama', maxSteps: 7 } }], focusedId: 'p2' });
+    store.save('/w/a', {
+      panels: [
+        { id: 'main', chatId: 'c-main-a', sessionId: 's1', config: { llmProvider: 'groq' } },
+        { id: 'p2', chatId: 'c-p2-a', sessionId: 's2', config: { llmProvider: 'ollama', maxSteps: 7 } },
+      ],
+      focusedId: 'p2',
+    });
     store.save('/w/b', { panels: [{ id: 'main', sessionId: 'x' }], focusedId: 'main' });
-    expect(store.load('/w/a')).toEqual({ panels: [{ id: 'main', sessionId: 's1', config: { llmProvider: 'groq' } }, { id: 'p2', sessionId: 's2', config: { llmProvider: 'ollama', maxSteps: 7 } }], focusedId: 'p2' });
-    expect(store.load('/w/b').panels).toHaveLength(1);
-    expect(store.load('/w/nuevo').panels).toEqual([{ id: 'main', sessionId: null, config: {} }]);
+    expect(store.load('/w/a')).toEqual({
+      panels: [
+        { id: 'main', chatId: 'c-main-a', sessionId: 's1', config: { llmProvider: 'groq' } },
+        { id: 'p2', chatId: 'c-p2-a', sessionId: 's2', config: { llmProvider: 'ollama', maxSteps: 7 } },
+      ],
+      focusedId: 'p2',
+    });
+    expect(store.load('/w/b').panels).toEqual([{ id: 'main', chatId: null, sessionId: 'x', config: {} }]);
+    expect(store.load('/w/nuevo').panels).toEqual([{ id: 'main', chatId: null, sessionId: null, config: {} }]);
   });
   it('JSON corrupto, sin almacenamiento o sin workspace no rompe nada', () => {
     expect(createLayoutStore(memory({ [STORAGE_KEY]: '{no json' })).load('/w').focusedId).toBe('main');

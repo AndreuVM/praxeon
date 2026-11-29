@@ -16,7 +16,8 @@ function makeEnv(overrides = {}) {
       streams.push(s);
       return s;
     }),
-    runMission: vi.fn(async (cfg) => ({ data: { session_id: 'run-1', execution_mode: cfg.execution_mode } })),
+    runMission: vi.fn(async (cfg) => ({ data: { session_id: 'run-1', chat_id: cfg.chat_id || null, execution_mode: cfg.execution_mode } })),
+    releaseChatCli: vi.fn(async (chatId) => ({ data: { chat_id: chatId, evicted: true } })),
     pauseMission: vi.fn(async () => ({})),
     resumeMission: vi.fn(async () => ({})),
     stopMission: vi.fn(async () => ({})),
@@ -306,21 +307,23 @@ describe('suscripción', () => {
 });
 
 describe('acciones', () => {
-  it('startMission: fija la sesión, abre su socket, guarda el chat y registra la lista', async () => {
+  it('startMission: fija la sesión, abre su socket, guarda el chat bajo chatId y registra la lista', async () => {
     const env = makeEnv();
     const store = new AgentSession(env.deps);
+    const initialChatId = store.chatId;
     store.setChatMessages([{ id: 'u', role: 'user', text: 'hola' }, { id: 'a', role: 'assistant' }]);
     await store.startMission({ goal: 'haz algo', execution_mode: 'full_access', llm_provider: 'simulator', supervisor: 'laya', max_steps: 3, workflow_id: 'wf' });
     const s = store.getState();
-    expect(s.session).toMatchObject({ sessionId: 'run-1', goal: 'haz algo', status: 'Active', execution_mode: 'full_access' });
+    expect(s.session).toMatchObject({ sessionId: 'run-1', chatId: initialChatId, goal: 'haz algo', status: 'Active', execution_mode: 'full_access' });
+    expect(s.chatId).toBe(initialChatId);
     expect(s.isRunning).toBe(true);
     expect(s.followExecution).toEqual({ workflowId: 'wf', executionId: 'wfx-run-1' });
     expect(s.nodes).toHaveLength(1);
     expect(s.logs[0].message).toContain('#run-1');
     expect(env.streams.map((x) => x.sid)).toEqual(['run-1']);
-    expect(env.deps.chats.chats['run-1']).toHaveLength(2);
+    expect(env.deps.chats.chats[initialChatId]).toHaveLength(2);
     expect(env.sessionsList.map((x) => x.session_id)).toEqual(['run-1']);
-    expect(env.api.runMission).toHaveBeenCalledWith(expect.objectContaining({ goal: 'haz algo', step_delay_ms: 1000, supervisor: 'laya' }));
+    expect(env.api.runMission).toHaveBeenCalledWith(expect.objectContaining({ goal: 'haz algo', chat_id: initialChatId, step_delay_ms: 1000, supervisor: 'laya' }));
   });
 
   it('startMission: la cascada se pide al configurador y un fallo deja la sesión parada con el error en el registro', async () => {
@@ -333,19 +336,27 @@ describe('acciones', () => {
     expect(env.streams).toHaveLength(0);
   });
 
-  it('startMission: el chat de la sesión anterior conserva lo previo si era real, y se descarta si no lo era', async () => {
+  it('startMission: conserva chatId estable e historial íntegro entre misiones consecutivas sin recortes ni copias por sid (R-082)', async () => {
     const env = makeEnv();
     const store = new AgentSession(env.deps);
     store.newClean();
-    const localSid = store.sid;
-    store.setChatMessages([{ id: '1' }, { id: '2' }, { id: '3' }, { id: '4' }]);
-    await store.startMission({ goal: 'x', llm_provider: 'simulator', supervisor: 'laya' });
-    expect(env.deps.chats.chats[localSid]).toBeUndefined();          // la sesión local no existía en el servidor
-    env.deps.setSessionsList([{ session_id: 'run-1' }]);
-    env.api.runMission.mockResolvedValueOnce({ data: { session_id: 'run-2' } });
-    await store.startMission({ goal: 'y', llm_provider: 'simulator', supervisor: 'laya' });
-    expect(env.deps.chats.chats['run-1']).toHaveLength(2);           // lo anterior a este mensaje
-    expect(env.deps.chats.chats['run-2']).toHaveLength(4);
+    const stableChatId = store.chatId;
+    store.setChatMessages([{ id: 'u1', role: 'user' }, { id: 'a1', role: 'assistant' }]);
+    await store.startMission({ goal: 'primera', llm_provider: 'agy', supervisor: 'laya' });
+    expect(store.sid).toBe('run-1');
+    expect(store.chatId).toBe(stableChatId);
+    expect(env.deps.chats.chats[stableChatId]).toHaveLength(2);
+
+    store.setChatMessages([{ id: 'u1' }, { id: 'a1' }, { id: 'u2' }, { id: 'a2' }]);
+    env.api.runMission.mockResolvedValueOnce({ data: { session_id: 'run-2', chat_id: stableChatId } });
+    await store.startMission({ goal: 'segunda', llm_provider: 'agy', supervisor: 'laya' });
+    expect(store.sid).toBe('run-2');
+    expect(store.chatId).toBe(stableChatId);
+    expect(env.api.runMission).toHaveBeenNthCalledWith(1, expect.objectContaining({ chat_id: stableChatId }));
+    expect(env.api.runMission).toHaveBeenNthCalledWith(2, expect.objectContaining({ chat_id: stableChatId }));
+    expect(env.deps.chats.chats[stableChatId]).toHaveLength(4);
+    expect(env.deps.chats.chats['run-1']).toBeUndefined();
+    expect(env.deps.chats.chats['run-2']).toBeUndefined();
   });
 
   it('pause / resume / stop', async () => {
@@ -398,13 +409,22 @@ describe('acciones', () => {
     }));
   });
 
-  it('startMission limpia finalAnswer y reinicia maxSeq al encadenar una segunda misión en el mismo panel', async () => {
+  it('startMission limpia finalAnswer y reinicia maxSeq de forma determinista incluso si llega un evento tardío durante runMission', async () => {
     let duringCall = null;
+    let seqAtNewSocket = null;
     const env = makeEnv({
       api: {
+        createWebSocketStream: vi.fn((sid, onMessage, onStatus, getSeq) => {
+          if (sid === 'run-2') seqAtNewSocket = getSeq();
+          const s = { sid, onMessage, onStatus, getSeq, closed: false, close: vi.fn(() => { s.closed = true; }) };
+          env.streams.push(s);
+          return s;
+        }),
         runMission: vi.fn(async (cfg) => {
           duringCall = { ...store.getState().session, maxSeq: store.getState().maxSeq };
-          return { data: { session_id: 'run-2', execution_mode: cfg.execution_mode } };
+          // Simula un evento tardío de la misión anterior justo antes de recibir la respuesta de la nueva
+          store.set('maxSeq', 19);
+          return { data: { session_id: 'run-2', chat_id: cfg.chat_id, execution_mode: cfg.execution_mode } };
         }),
       },
     });
@@ -413,6 +433,7 @@ describe('acciones', () => {
     store.setSession((prev) => ({ ...prev, sessionId: 'run-1', status: 'Completed', finalAnswer: 'respuesta previa' }));
     await store.startMission({ goal: 'segunda', llm_provider: 'agy', supervisor: 'laya', agy_tools: ['commands'], agy_tools_ack: ['commands'], agy_tools_critical_confirmed: true });
     expect(duringCall).toMatchObject({ status: 'Starting', finalAnswer: null, maxSeq: 0, agyToolsEnabled: { groups: ['commands'], titles: ['commands'] } });
+    expect(seqAtNewSocket).toBe(0);
     expect(store.getState().maxSeq).toBe(0);
   });
 
@@ -426,12 +447,17 @@ describe('acciones', () => {
     warn.mockRestore();
   });
 
-  it('newClean: sesión local nueva, chat vacío, cajón cerrado y vista en conversación', () => {
+  it('newClean: genera nuevo chatId, libera el CLI anterior si estaba ocioso y limpia chat/grafo', () => {
     const env = makeEnv();
     const store = new AgentSession(env.deps, { config: { executionMode: 'local_restricted', llmProvider: 'simulator', supervisor: 'laya' } });
+    const prevChatId = store.chatId;
     store.setChatMessages([{ id: 'x' }]);
     store.newClean();
     const s = store.getState();
+    expect(env.api.releaseChatCli).toHaveBeenCalledWith(prevChatId);
+    expect(store.chatId).toMatch(/^c-/);
+    expect(store.chatId).not.toBe(prevChatId);
+    expect(s.chatId).toBe(store.chatId);
     expect(s.session.sessionId).toMatch(/^s-[a-z0-9]+$/);
     expect(s.session.execution_mode).toBe('local_restricted');
     expect(s.chatMessages).toEqual([]);
@@ -439,6 +465,16 @@ describe('acciones', () => {
     expect(env.ui.closeDrawer).toHaveBeenCalled();
     expect(env.ui.showLive).toHaveBeenCalled();
     expect(env.streams.map((x) => x.sid)).toEqual([s.session.sessionId]);
+  });
+
+  it('newClean no libera el CLI si había una misión en curso o si se indica releasePrevious=false', () => {
+    const env = makeEnv();
+    const store = new AgentSession(env.deps);
+    store.setIsRunning(true);
+    store.newClean();
+    expect(env.api.releaseChatCli).not.toHaveBeenCalled();
+    store.newClean({ releasePrevious: false });
+    expect(env.api.releaseChatCli).not.toHaveBeenCalled();
   });
 
   it('approve: registra la aprobación y actualiza decisión, nodo y métricas; si el servidor falla, avisa y no cambia', async () => {
@@ -481,7 +517,7 @@ describe('acciones', () => {
     expect(s.decisionsMap[nodeId]).toMatchObject({ status: 'BLOCKED', reason: 'no me fío' });
     expect(s.nodes.find((n) => n.id === nodeId).status).toBe('BLOCK');
     expect(s.chatMessages.at(-1)).toMatchObject({ role: 'operator', text: 'Rechazado: no me fío' });
-    expect(env.deps.chats.chats['rec-fixture']).toHaveLength(1);
+    expect(env.deps.chats.chats[store.chatId]).toHaveLength(1);
     expect(s.logs.at(-1)).toMatchObject({ level: 'ERROR' });
   });
 
@@ -510,24 +546,40 @@ describe('acciones', () => {
 });
 
 describe('loadSession', () => {
-  const snapshot = (sid) => ({ data: { session_id: sid, goal: `meta ${sid}`, status: 'Completed', execution_mode: 'local_restricted', summary: { total_decisions: 3, allowed_count: 2, blocked_count: 1, review_count: 0 }, created_at: '2026-11-15T12:00:00Z' } });
+  const snapshot = (sid, extra = {}) => ({ data: { session_id: sid, goal: `meta ${sid}`, status: 'Completed', execution_mode: 'local_restricted', summary: { total_decisions: 3, allowed_count: 2, blocked_count: 1, review_count: 0 }, created_at: '2026-11-15T12:00:00Z', ...extra } });
 
-  it('carga snapshot, historial y chat reconstruido, y abre el socket de esa sesión', async () => {
-    const env = makeEnv({ api: { fetchSession: vi.fn(async (sid) => snapshot(sid)), fetchAllEvents: vi.fn(async () => MANUAL.events.slice(0, 4)) } });
+  it('carga snapshot, adopta chat_id del servidor, reconstruye el chat bajo chatId y abre el socket con maxSeq=0', async () => {
+    let seqAtOpen = null;
+    const env = makeEnv({
+      api: {
+        fetchSession: vi.fn(async (sid) => snapshot(sid, { chat_id: 'c-server-1' })),
+        fetchAllEvents: vi.fn(async () => MANUAL.events.slice(0, 4)),
+        createWebSocketStream: vi.fn((sid, onMessage, onStatus, getSeq) => {
+          seqAtOpen = getSeq();
+          const s = { sid, onMessage, onStatus, getSeq, closed: false, close: vi.fn(() => { s.closed = true; }) };
+          env.streams.push(s);
+          return s;
+        }),
+      },
+    });
     env.deps.rebuildChat = vi.fn(() => [{ id: 'r', role: 'user', text: 'reconstruido' }]);
     const store = new AgentSession(env.deps);
+    store.set('maxSeq', 42);
     await store.loadSession('old-1');
     const s = store.getState();
-    expect(s.session).toMatchObject({ sessionId: 'old-1', goal: 'meta old-1', status: 'Completed', metrics: { totalDecisions: 3, allowed: 2, blocked: 1, review: 0 } });
+    expect(seqAtOpen).toBe(0);
+    expect(store.chatId).toBe('c-server-1');
+    expect(s.chatId).toBe('c-server-1');
+    expect(s.session).toMatchObject({ sessionId: 'old-1', chatId: 'c-server-1', goal: 'meta old-1', status: 'Completed', metrics: { totalDecisions: 3, allowed: 2, blocked: 1, review: 0 } });
     expect(s.events.map((e) => e.sequence)).toEqual(MANUAL.events.slice(0, 4).map((e) => e.sequence).reverse());
     expect(s.chatMessages).toEqual([{ id: 'r', role: 'user', text: 'reconstruido' }]);
-    expect(env.deps.chats.chats['old-1']).toHaveLength(1);
+    expect(env.deps.chats.chats['c-server-1']).toHaveLength(1);
     expect(env.streams.map((x) => x.sid)).toEqual(['old-1']);
     expect(env.ui.showLive).toHaveBeenCalled();
     expect(s.logs.at(-1).message).toBe('Sesión #old-1 cargada exitosamente.');
   });
 
-  it('usa el chat guardado y no lo reconstruye', async () => {
+  it('lee el chat guardado retrocompatible por sid cuando el snapshot legacy no trae chat_id y no lo reconstruye', async () => {
     const env = makeEnv({ api: { fetchSession: vi.fn(async (sid) => snapshot(sid)) } });
     env.deps.chats.chats['old-2'] = [{ id: 'guardado' }];
     const store = new AgentSession(env.deps);
@@ -536,12 +588,27 @@ describe('loadSession', () => {
     expect(env.deps.rebuildChat).not.toHaveBeenCalled();
   });
 
-  it('sin snapshot en el servidor deja la sesión con ese id', async () => {
+  it('sin snapshot en el servidor conserva el chatId preferido y su historial local (servidor reiniciado o misión purgada)', async () => {
     const env = makeEnv();
-    const store = new AgentSession(env.deps);
-    await store.loadSession('fantasma');
+    env.deps.chats.chats['c-persisted'] = [{ id: 'local-1', role: 'user', text: 'previo' }];
+    const store = new AgentSession(env.deps, { chatId: 'c-persisted' });
+    await store.loadSession('fantasma', { chatId: 'c-persisted' });
+    expect(store.chatId).toBe('c-persisted');
+    expect(store.getState().chatMessages).toEqual([{ id: 'local-1', role: 'user', text: 'previo' }]);
     expect(store.getState().session.sessionId).toBe('fantasma');
     expect(env.streams.map((x) => x.sid)).toEqual(['fantasma']);
+  });
+
+  it('restoreChat preserva chatId e historial local sin disparar releaseChatCli ni abrir socket', () => {
+    const env = makeEnv();
+    env.deps.chats.chats['c-restored'] = [{ id: 'm1', role: 'user', text: 'hola' }];
+    const store = new AgentSession(env.deps);
+    store.restoreChat('c-restored', 's-purged');
+    expect(store.chatId).toBe('c-restored');
+    expect(store.getState().chatMessages).toEqual([{ id: 'm1', role: 'user', text: 'hola' }]);
+    expect(store.getState().session.sessionId).toBe('ready');
+    expect(env.api.releaseChatCli).not.toHaveBeenCalled();
+    expect(env.streams).toHaveLength(0);
   });
 
   it('si se pide otra sesión mientras la primera carga, el historial de la primera se descarta', async () => {
@@ -559,31 +626,44 @@ describe('loadSession', () => {
   });
 });
 
-describe('chat compartido', () => {
-  it('updateChat guarda bajo la sesión actual, la deja como la más reciente y persiste una vez', () => {
+describe('chat compartido (R-082)', () => {
+  it('updateChat guarda bajo chatId, lo deja como el más reciente y persiste una vez', () => {
     const env = makeEnv();
-    const store = new AgentSession(env.deps);
-    store.sid = 'a';
+    const store = new AgentSession(env.deps, { chatId: 'c-a' });
     store.updateChat([{ id: 1 }]);
-    store.sid = 'b';
+    store.chatId = 'c-b';
     store.updateChat([{ id: 2 }]);
-    store.sid = 'a';
+    store.chatId = 'c-a';
     store.updateChat((prev) => [...prev, { id: 3 }]);
-    expect(Object.keys(env.deps.chats.chats)).toEqual(['b', 'a']);
+    expect(Object.keys(env.deps.chats.chats)).toEqual(['c-b', 'c-a']);
     vi.advanceTimersByTime(50);
     expect(env.persisted).toHaveBeenCalledTimes(1);
     expect(env.persisted.mock.calls[0][0]).toBe(env.deps.chats.chats);
   });
 
-  it('dos sesiones comparten un único registro: ninguna pisa lo de la otra', () => {
+  it('dos paneles concurrentes tienen chatId distintos y comparten registro sin pisarse', async () => {
     const chats = createChatRegistry({ load: () => ({}), persist: vi.fn(), delayMs: 10 });
-    const a = new AgentSession({ ...makeEnv().deps, chats });
-    const b = new AgentSession({ ...makeEnv().deps, chats });
-    a.sid = 'a';
-    b.sid = 'b';
+    const envA = makeEnv({ deps: { chats } });
+    const envB = makeEnv({ deps: { chats } });
+    const registry = createSessionRegistry((panelId) => (panelId === 'main' ? envA.deps : envB.deps));
+    const a = registry.open('main');
+    const b = registry.open('p2');
+    expect(a.chatId).not.toBe(b.chatId);
     a.updateChat([{ id: 'de-a' }]);
     b.updateChat([{ id: 'de-b' }]);
-    expect(chats.chats).toEqual({ a: [{ id: 'de-a' }], b: [{ id: 'de-b' }] });
+    await a.startMission({ goal: 'misión A', llm_provider: 'agy', supervisor: 'laya' });
+    await b.startMission({ goal: 'misión B', llm_provider: 'agy', supervisor: 'laya' });
+    expect(envA.api.runMission).toHaveBeenCalledWith(expect.objectContaining({ chat_id: a.chatId }));
+    expect(envB.api.runMission).toHaveBeenCalledWith(expect.objectContaining({ chat_id: b.chatId }));
+    expect(chats.get(a.chatId)).toEqual([{ id: 'de-a' }]);
+    expect(chats.get(b.chatId)).toEqual([{ id: 'de-b' }]);
+  });
+
+  it('chatRegistry.get ofrece lectura de respaldo por sid cuando no existe entrada por chatId', () => {
+    const chats = createChatRegistry({ load: () => ({ 's-legacy': [{ id: 'old' }] }), persist: vi.fn(), delayMs: 10 });
+    expect(chats.get('c-new', 's-legacy')).toEqual([{ id: 'old' }]);
+    chats.touch('c-new', [{ id: 'new' }]);
+    expect(chats.get('c-new', 's-legacy')).toEqual([{ id: 'new' }]);
   });
 });
 

@@ -777,6 +777,24 @@ export async function runMission(missionConfig, options = {}) {
   return await res.json();
 }
 
+/**
+ * Libera explícitamente el proceso CLI caliente asociado a un hilo de chat (`chat_id`) si está ocioso (R-082).
+ * Best-effort: nunca falla la interfaz si el servidor está offline o no había proceso caliente.
+ */
+export async function releaseChatCli(chatId) {
+  const cleanId = typeof chatId === 'string' ? chatId.trim() : '';
+  if (!cleanId) return null;
+  try {
+    const res = await authFetch(`${API_BASE}/chats/${encodeURIComponent(cleanId)}/cli`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function pauseMission(sessionId) {
   const res = await authFetch(`${API_BASE}/sessions/${sessionId}/pause`, {
     method: 'POST',

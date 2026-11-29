@@ -36,6 +36,7 @@ import { PROVIDERS, REASONING_LEVELS, saveChoice, savedChoice } from '../../util
  */
 export default function RemoteChatTab({
   session = {},
+  chatId = null,
   isRunning = false,
   isPaused = false,
   events = [],
@@ -245,6 +246,7 @@ export default function RemoteChatTab({
 
     onStartMission?.({
       goal: task,
+      chat_id: chatId || session?.chatId || undefined,
       execution_mode: executionMode,
       full_access_confirmed: isFullAccess && fullAccessConfirmed,
       autonomous: isFullAccess && fullAccessConfirmed,

@@ -96,6 +96,7 @@ export default function AgentPanel({
       )}
       <Conversation
         session={state.session}
+        chatId={state.chatId || store.chatId}
         isRunning={state.isRunning}
         isPaused={state.isPaused}
         events={state.events}

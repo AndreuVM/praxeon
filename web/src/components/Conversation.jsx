@@ -26,6 +26,7 @@ function lastAssistantIndex(messages) {
 
 export default function Conversation({
   session = {},
+  chatId = null,
   isRunning = false,
   isPaused = false,
   events = [],
@@ -379,6 +380,7 @@ export default function Conversation({
     // Disparar inicio de misión en backend
     onStartMission?.({
       goal: task,
+      chat_id: chatId || session?.chatId || undefined,
       execution_mode: executionMode,
       full_access_confirmed: isFullAccess && Boolean(fullAccessConfirmed),
       autonomous: isFullAccess && Boolean(fullAccessConfirmed),

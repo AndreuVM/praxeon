@@ -65,9 +65,9 @@ export function persistChatConfig(config) {
 }
 
 /**
- * Registro de chats compartido por todas las sesiones abiertas (FE-007). Antes cada copia de la aplicación guardaba su propio mapa
- * entero en `localStorage`; con varios paneles, cada uno habría pisado lo que escribió el otro. Aquí hay UN mapa en memoria y UNA
- * escritura diferida. `chats[sid]` es la lista de mensajes de esa sesión; las más recientes son las últimas insertadas.
+ * Registro de chats compartido por todas las sesiones abiertas (FE-007 · R-082).
+ * Indexado por `chatId` (hilo conversacional estable); mantiene lectura de respaldo por `sid`
+ * para recuperar conversaciones persistidas antes de separar `chatId` de `sessionId`.
  */
 export function createChatRegistry({ load = loadChats, persist = persistChats, delayMs = 400 } = {}) {
   const registry = { chats: load(), timer: null };
@@ -75,9 +75,19 @@ export function createChatRegistry({ load = loadChats, persist = persistChats, d
     clearTimeout(registry.timer);
     registry.timer = setTimeout(() => persist(registry.chats), delayMs);
   };
-  registry.touch = (sid, messages) => {           // guarda y deja la sesión como la más reciente
-    delete registry.chats[sid];
-    registry.chats[sid] = messages;
+  registry.get = (chatId, fallbackSid = null) => {
+    if (chatId && Array.isArray(registry.chats[chatId]) && registry.chats[chatId].length > 0) {
+      return registry.chats[chatId];
+    }
+    if (fallbackSid && fallbackSid !== chatId && Array.isArray(registry.chats[fallbackSid]) && registry.chats[fallbackSid].length > 0) {
+      return registry.chats[fallbackSid];
+    }
+    return undefined;
+  };
+  registry.touch = (chatId, messages) => {           // guarda bajo `chatId` y lo deja como el más reciente
+    if (!chatId) return;
+    delete registry.chats[chatId];
+    registry.chats[chatId] = messages;
     registry.schedule();
   };
   return registry;

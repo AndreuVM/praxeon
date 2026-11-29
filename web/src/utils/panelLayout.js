@@ -78,9 +78,9 @@ export function pickConfig(config) {
   return out;
 }
 
-/** Normaliza lo guardado (puede venir manipulado o de otra versión) a `{ panels: [{ id, sessionId, config }], focusedId }`. */
+/** Normaliza lo guardado (puede venir manipulado o de otra versión) a `{ panels: [{ id, chatId, sessionId, config }], focusedId }`. */
 export function sanitize(raw) {
-  const out = { panels: [{ id: MAIN_ID, sessionId: null, config: {} }], focusedId: MAIN_ID };
+  const out = { panels: [{ id: MAIN_ID, chatId: null, sessionId: null, config: {} }], focusedId: MAIN_ID };
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.panels)) return out;
   const seen = new Set();
   const panels = [];
@@ -89,9 +89,16 @@ export function sanitize(raw) {
     if (!id || seen.has(id) || !/^(main|p\d{1,2})$/.test(id) || panels.length >= MAX_PANELS) continue;
     seen.add(id);
     const sid = p.sessionId;
-    panels.push({ id, sessionId: typeof sid === 'string' && sid && sid !== 'ready' && sid.length < 200 ? sid : null, config: pickConfig(p.config) });
+    const rawCid = typeof p.chatId === 'string' ? p.chatId.trim() : '';
+    const chatId = rawCid && rawCid.length <= 128 ? rawCid : null;
+    panels.push({
+      id,
+      chatId,
+      sessionId: typeof sid === 'string' && sid && sid !== 'ready' && sid.length < 200 ? sid : null,
+      config: pickConfig(p.config),
+    });
   }
-  if (!seen.has(MAIN_ID)) panels.unshift({ id: MAIN_ID, sessionId: null, config: {} });
+  if (!seen.has(MAIN_ID)) panels.unshift({ id: MAIN_ID, chatId: null, sessionId: null, config: {} });
   out.panels = panels.slice(0, MAX_PANELS);
   out.focusedId = out.panels.some((p) => p.id === raw.focusedId) ? raw.focusedId : MAIN_ID;
   return out;

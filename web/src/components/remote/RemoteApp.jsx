@@ -119,6 +119,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   }, [agent]);
 
   const {
+    chatId,
     session,
     nodes,
     decisionsMap,
@@ -421,6 +422,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
         {tab === 'chat' && (
           <RemoteChatTab
             session={session}
+            chatId={chatId || agent.chatId}
             isRunning={isRunning}
             isPaused={isPaused}
             events={events}

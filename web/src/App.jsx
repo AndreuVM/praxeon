@@ -299,16 +299,20 @@ function DesktopApp() {
       return;
     }
     // Un panel nuevo parte de una COPIA de la configuración del enfocado; la confirmación de Full Access se da en cada panel
-    sessions.open(result.id, { config: { ...live.getState().missionConfig, fullAccessConfirmed: false } }).newClean();
+    sessions.open(result.id, { config: { ...live.getState().missionConfig, fullAccessConfirmed: false } }).newClean({ releasePrevious: false });
     setLayout(result.layout);
     setActiveNav('live');
   };
   const handleClosePanel = async (id) => {
     const store = sessions.get(id);
     if (!store || layout.order.length <= 1) return;
-    if (store.getState().isRunning) {
+    const running = store.getState().isRunning;
+    if (running) {
       const ok = await confirmDialog(`${panelLabel(id)} tiene una misión en curso. Cerrar el panel no la detiene: sigue en el servidor y la verás en Sesiones.`, { confirmLabel: 'Cerrar panel' });
       if (!ok) return;
+    } else if (store.chatId) {
+      // Liberar explícitamente el proceso CLI caliente del hilo si no hay misión activa (R-082)
+      Promise.resolve(api.releaseChatCli?.(store.chatId)).catch(() => {});
     }
     sessions.close(id);
     setLayout((l) => closePanel(l, id));
@@ -331,34 +335,54 @@ function DesktopApp() {
     };
   });
 
-  // Paneles de un workspace que se guardaron: se abren de nuevo con su sesión (la conversación y el estado vienen del servidor)
-  const restorePanels = async (path) => {
-    const saved = layoutStore.load(path);
+  // Paneles de un workspace que se guardaron: se abren de nuevo con su chatId y su sesión (conservando historial local aunque el servidor reinicie)
+  const restorePanels = async (path, savedLayout = null) => {
+    const saved = savedLayout || layoutStore.load(path);
     const savedMain = saved.panels.find((x) => x.id === MAIN_ID);
     if (savedMain && Object.keys(savedMain.config).length > 0) sessions.get(MAIN_ID).setMissionConfig((c) => ({ ...c, ...savedMain.config }));
     const extras = saved.panels.filter((x) => x.id !== MAIN_ID);
     if (extras.length === 0) return;
     const base = { ...sessions.get(MAIN_ID).getState().missionConfig, fullAccessConfirmed: false };
     await Promise.all(extras.map((x) => {
-      const store = sessions.open(x.id, { config: { ...base, ...x.config } });
-      return x.sessionId ? store.loadSession(x.sessionId) : Promise.resolve(store.newClean());
+      const store = sessions.open(x.id, { chatId: x.chatId || null, config: { ...base, ...x.config } });
+      if (x.sessionId) return store.loadSession(x.sessionId, { chatId: x.chatId || null });
+      if (x.chatId) {
+        store.restoreChat(x.chatId, null);
+        return Promise.resolve();
+      }
+      store.newClean({ releasePrevious: false });
+      return Promise.resolve();
     }));
     setLayout({ order: [MAIN_ID, ...extras.map((x) => x.id)], focusedId: saved.focusedId, maximizedId: null });
   };
 
-  // La disposición se guarda por workspace (paneles abiertos, la sesión de cada uno y cuál tiene el foco)
-  const layoutKey = JSON.stringify([layout.order.map((id) => [id, sessions.get(id)?.getState().session.sessionId || null, pickConfig(sessions.get(id)?.getState().missionConfig)]), layout.focusedId, registryVersion >= 0]);
+  // La disposición se guarda por workspace (paneles abiertos, chatId estable, última sesión y cuál tiene el foco)
+  const layoutKey = JSON.stringify([
+    layout.order.map((id) => [
+      id,
+      sessions.get(id)?.chatId || null,
+      sessions.get(id)?.getState().session.sessionId || null,
+      pickConfig(sessions.get(id)?.getState().missionConfig),
+    ]),
+    layout.focusedId,
+    registryVersion >= 0,
+  ]);
   useEffect(() => {
     const path = workspace?.path;
     if (!path || layoutOwnerRef.current !== path) return;
     layoutStore.save(path, {
-      panels: layout.order.map((id) => ({ id, sessionId: sessions.get(id)?.getState().session.sessionId || null, config: pickConfig(sessions.get(id)?.getState().missionConfig) })),
+      panels: layout.order.map((id) => ({
+        id,
+        chatId: sessions.get(id)?.chatId || null,
+        sessionId: sessions.get(id)?.getState().session.sessionId || null,
+        config: pickConfig(sessions.get(id)?.getState().missionConfig),
+      })),
       focusedId: layout.focusedId,
     });
   }, [layoutKey, workspace?.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Cada workspace tiene su propia conversación: al cambiar de workspace no se conserva la sesión actual (sigue en el servidor y
-  // en la lista de sesiones), se carga la última usada en el workspace nuevo o, si no tiene ninguna, se abre una sesión limpia.
+  // en la lista de sesiones), se carga la última usada en el workspace nuevo o, si no tiene ninguna, se restaura su `chatId` local o se abre limpia.
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
   const lastWorkspacePathRef = useRef(null);
@@ -372,16 +396,18 @@ function DesktopApp() {
     (async () => {
       const nav = activeNavRef.current;
       const same = (a, b) => Boolean(a && b) && a.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === b.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      const saved = layoutStore.load(path);
+      const savedMain = saved.panels.find((x) => x.id === MAIN_ID);
       let target = null;
       try {
         const res = await api.fetchSessions();
         target = (res?.data || [])
           .filter((sess) => same(sess.workspace_root, path))
           .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0] || null;
-      } catch { /* sin lista de sesiones: se abre una limpia */ }
+      } catch { /* sin lista de sesiones: se conserva chatId local si existía */ }
       if (cancelled) return;
       // Al CAMBIAR de workspace, los paneles extra del anterior se cierran (sus sesiones siguen en el servidor). Al arrancar no hay
-      // nada que cerrar: si la persona ya abrió un panel mientras cargaba, se respeta. El principal carga la última sesión.
+      // nada que cerrar: si la persona ya abrió un panel mientras cargaba, se respeta. El principal carga la última sesión o restaura su chatId.
       const switched = previous !== null;
       if (switched) {
         sessions.ids().filter((id) => id !== MAIN_ID).forEach((id) => sessions.close(id));
@@ -389,9 +415,14 @@ function DesktopApp() {
         setUnread({});
       }
       const main = sessions.get(MAIN_ID);
-      if (target) await main.loadSession(target.session_id);
-      else main.newClean();
-      if (switched || sessions.ids().length === 1) await restorePanels(path);   // los paneles que este workspace tenía abiertos
+      if (target) {
+        await main.loadSession(target.session_id, { chatId: target.chat_id || savedMain?.chatId || null });
+      } else if (savedMain?.chatId) {
+        main.restoreChat(savedMain.chatId, savedMain.sessionId);
+      } else {
+        main.newClean({ releasePrevious: false });
+      }
+      if (switched || sessions.ids().length === 1) await restorePanels(path, saved);   // los paneles que este workspace tenía abiertos
       layoutOwnerRef.current = path;
       if (nav !== 'live') setActiveNav(nav);                          // cambiar de workspace no te saca de la vista en que estabas
     })();

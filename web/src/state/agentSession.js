@@ -10,6 +10,22 @@ import { INITIAL_SESSION, INITIAL_NODES, INITIAL_DECISIONS_MAP, INITIAL_LOGS, IN
 
 const now = () => clockOf(Date.now());
 const EMPTY_METRICS = () => ({ totalDecisions: 0, allowed: 0, blocked: 0, review: 0 });
+const MAX_CHAT_ID_LEN = 128;
+
+export function createChatId() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `c-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    }
+  } catch { /* fallback sin WebCrypto */ }
+  return `c-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+}
+
+function normalizeChatId(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  return clean && clean.length <= MAX_CHAT_ID_LEN ? clean : null;
+}
 
 /**
  * deps:
@@ -21,20 +37,25 @@ const EMPTY_METRICS = () => ({ totalDecisions: 0, allowed: 0, blocked: 0, review
  *  onConfigChange(config)                          // opcional: la configuración de este panel cambió (la última usada pasa a ser el valor por defecto)
  */
 export class AgentSession {
-  constructor(deps, { workspaceNote = 'Runtime de PRAXEON inicializado. Listo para recibir una misión.', config = {} } = {}) {
+  constructor(deps, { workspaceNote = 'Runtime de PRAXEON inicializado. Listo para recibir una misión.', config = {}, chatId = null } = {}) {
     this.deps = deps;
-    this.sid = null;                                  // sesión cuyo chat se está escribiendo
+    this.chatId = normalizeChatId(chatId) || createChatId();  // hilo conversacional estable entre misiones (R-082)
+    this.sid = null;                                          // misión activa/cargada en este panel
     this.stream = null;
     this.streamSid = null;
     this.disposed = false;
     this.listeners = new Set();
     this.depth = 0;
     this.dirty = false;
+    const initialChat = normalizeChatId(chatId)
+      ? (deps.chats?.get ? deps.chats.get(this.chatId) : deps.chats?.chats?.[this.chatId]) || []
+      : [];
     this.state = {
       ...createSessionState({ logs: [{ time: now(), level: 'INFO', message: workspaceNote }] }),
+      chatId: this.chatId,
       isPaused: false,
       followExecution: null,
-      chatMessages: [],
+      chatMessages: initialChat,
       missionConfig: { ...config },          // proveedor, modelo, supervisor, modo, pasos…: PROPIOS de este panel (FE-011)
     };
   }
@@ -141,11 +162,12 @@ export class AgentSession {
   }
 
   // ------------------------------------------------------------------ chat -------------------------------------------------------------
-  /** Cambia los mensajes del chat y los guarda bajo la sesión actual. */
+  /** Cambia los mensajes del chat y los guarda bajo el hilo `chatId` estable del panel (R-082). */
   updateChat = (updater) => {
     const prev = this.state.chatMessages;
     const next = typeof updater === 'function' ? updater(prev) : updater;
-    if (this.sid) this.deps.chats.touch(this.sid, next);
+    const key = this.chatId || this.sid;
+    if (key) this.deps.chats.touch(key, next);
     this.setChatMessages(next);
   };
 
@@ -158,18 +180,22 @@ export class AgentSession {
 
   // ------------------------------------------------------------------ acciones ---------------------------------------------------------
   async startMission({
-    goal, execution_mode, autonomous = false, allow_unattended_execution = false, full_access_confirmed = false, llm_provider, llm_model,
+    goal, chat_id, execution_mode, autonomous = false, allow_unattended_execution = false, full_access_confirmed = false, llm_provider, llm_model,
     reasoning_level, decision_model, supervisor, max_steps, llm_failure_policy, api_key, base_url, workspace_root, chat_history, workflow_id, attachments,
     agy_tools, agy_tools_ack, agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
     remote_operator_token,
   }) {
     const { api, chats } = this.deps;
+    const effectiveChatId = normalizeChatId(chat_id) || this.chatId || createChatId();
+    this.chatId = effectiveChatId;
     this.batch(() => {
+      this.set('chatId', effectiveChatId);
       this.setIsRunning(true);
       this.setIsPaused(false);
       this.set('maxSeq', 0);
       this.setSession((prev) => ({
         ...prev,
+        chatId: effectiveChatId,
         status: 'Starting',
         finalAnswer: null,
         generatedImages: [],
@@ -182,7 +208,7 @@ export class AgentSession {
 
     try {
       const missionPayload = {
-        goal, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, reasoning_level, decision_model,
+        goal, chat_id: effectiveChatId, execution_mode, autonomous, allow_unattended_execution, full_access_confirmed, llm_provider, llm_model, reasoning_level, decision_model,
         api_key, base_url, supervisor: decision_model?.provider || supervisor, max_steps, llm_failure_policy, step_delay_ms: 1000,
         workspace_root, chat_history, workflow_id, attachments, agy_tools, agy_tools_ack,
         agy_tools_critical_confirmed, agy_tools_config_confirmed_at, agy_tools_launch_confirmed_at,
@@ -193,23 +219,21 @@ export class AgentSession {
       if (!res?.data) return;
 
       const sid = res.data.session_id;
-      const previousSid = this.sid;
-      const wasRealSession = this.deps.getSessionsList().some((x) => x.session_id === previousSid);
+      const returnedChatId = normalizeChatId(res.data.chat_id) || effectiveChatId;
+      this.chatId = returnedChatId;
       this.sid = sid;
       this.batch(() => {
-        // La conversación continúa en la sesión nueva; la anterior conserva lo que tenía antes de este mensaje
-        const prev = this.state.chatMessages;
-        chats.chats[sid] = prev;
-        if (previousSid && previousSid !== sid) {
-          if (wasRealSession) chats.chats[previousSid] = prev.slice(0, -2);
-          else delete chats.chats[previousSid];
-        }
-        chats.schedule();
+        // El historial del hilo se indexa por `chatId` estable: sin copias ni recortes entre `session_id` (R-082)
+        chats.touch(returnedChatId, this.state.chatMessages);
 
+        this.set('chatId', returnedChatId);
+        // Reinicio determinista de `maxSeq` ANTES de abrir el nuevo WebSocket en `setSession` (FE-007)
+        this.set('maxSeq', 0);
         this.setFollowExecution(workflow_id ? { workflowId: workflow_id, executionId: `wfx-${sid}` } : null);
         const effModel = res.data.decision_model_effective || decision_model;
         this.setSession({
           sessionId: sid,
+          chatId: returnedChatId,
           status: 'Active',
           agent: 'CodingAgent',
           goal,
@@ -236,7 +260,6 @@ export class AgentSession {
         this.setNodes([{ ...START_NODE }]);
         this.setSelectedNodeId('start');
         this.setDecisionsMap({});
-        this.set('maxSeq', 0);
         this.setEvents([]);
         this.setLogs([
           { time: timeStr, level: 'INFO', message: `Iniciando la sesión interactiva #${sid} con el modelo (${llm_provider.toUpperCase()}) y el supervisor (${supervisor.toUpperCase()})` },
@@ -294,17 +317,26 @@ export class AgentSession {
     }
   }
 
-  /** Sesión nueva y vacía (grafo y chat en blanco, sin memoria previa). */
-  newClean() {
+  /** Sesión nueva y vacía (grafo y chat en blanco, nuevo `chatId` y liberación del CLI anterior si estaba ocioso). */
+  newClean({ releasePrevious = true } = {}) {
     const cfg = this.state.missionConfig;
+    const prevChatId = this.chatId;
+    const wasRunning = this.state.isRunning;
+    if (releasePrevious && prevChatId && !wasRunning) {
+      Promise.resolve(this.deps.api.releaseChatCli?.(prevChatId)).catch(() => {});
+    }
+    const nextChatId = createChatId();
     const newSid = `s-${Math.random().toString(36).substring(2, 9)}`;
     const timeStr = now();
+    this.chatId = nextChatId;
     this.batch(() => {
       this.setIsRunning(false);
       this.setIsPaused(false);
       this.set('maxSeq', 0);
+      this.set('chatId', nextChatId);
       this.setSession({
         sessionId: newSid,
+        chatId: nextChatId,
         status: 'Ready',
         agent: 'CodingAgent',
         goal: 'Nueva sesión limpia. Introduce un prompt para iniciar la misión.',
@@ -332,47 +364,111 @@ export class AgentSession {
     });
   }
 
-  /** Carga una sesión existente con su snapshot de árbol, decisiones y eventos. */
-  async loadSession(sid) {
-    const { api, chats } = this.deps;
-    const cachedChat = chats.chats[sid];
+  /** Restaura un `chatId` guardado y su historial local aunque la última misión del servidor ya no exista (R-082). */
+  restoreChat(chatId, fallbackSid = null) {
+    const { chats } = this.deps;
+    const restoredId = normalizeChatId(chatId) || createChatId();
+    const localChat = (chats.get ? chats.get(restoredId, fallbackSid) : (chats.chats?.[restoredId] || (fallbackSid ? chats.chats?.[fallbackSid] : undefined))) || [];
+    const cfg = this.state.missionConfig;
+    this.chatId = restoredId;
+    this.sid = null;
     this.batch(() => {
       this.setIsRunning(false);
       this.setIsPaused(false);
       this.set('maxSeq', 0);
-      // El chat de la sesión elegida: la copia guardada, o vacío hasta reconstruirlo desde el backend
+      this.set('chatId', restoredId);
+      this.setSession({
+        sessionId: 'ready',
+        chatId: restoredId,
+        status: 'Ready',
+        agent: 'CodingAgent',
+        goal: 'Hilo restaurado. Introduce un prompt para continuar.',
+        execution_mode: cfg.executionMode || 'local_restricted',
+        metrics: EMPTY_METRICS(),
+        kpis: { totalDecisions: 0, allowedDecisions: 0, blockedDecisions: 0, reviewDecisions: 0 },
+        runtime: {
+          provider: `${(cfg.llmProvider || 'SIMULATOR').toUpperCase()} + ${(cfg.supervisor || 'LAYA').toUpperCase()}`,
+          version: 'v1.0.0',
+          latencyP50: '—',
+          executionTime: 'Live',
+        },
+        finalAnswer: null,
+        generatedImages: [],
+      });
+      this.setNodes([{ ...START_NODE }]);
+      this.setSelectedNodeId('start');
+      this.setDecisionsMap({});
+      this.setEvents([]);
+      this.setChatMessages(localChat);
+    });
+  }
+
+  /** Carga una sesión existente con su snapshot de árbol, decisiones y eventos (adoptando su `chat_id` si existe). */
+  async loadSession(sid, { chatId: preferredChatId = null } = {}) {
+    const { api, chats } = this.deps;
+    const lookupChat = (cid, fallbackSid) => (
+      chats.get
+        ? chats.get(cid, fallbackSid)
+        : ((cid && chats.chats?.[cid]) || (fallbackSid ? chats.chats?.[fallbackSid] : undefined))
+    );
+    const listEntry = this.deps.getSessionsList?.().find((x) => x.session_id === sid) || null;
+    const hintChatId = normalizeChatId(preferredChatId) || normalizeChatId(listEntry?.chat_id) || (this.sid === sid ? this.chatId : null);
+    const provisionalChatId = hintChatId || createChatId();
+    const cachedChat = hintChatId ? lookupChat(hintChatId, sid) : lookupChat(null, sid);
+
+    this.batch(() => {
+      this.setIsRunning(false);
+      this.setIsPaused(false);
+      this.set('maxSeq', 0);
       this.sid = sid;
+      this.chatId = provisionalChatId;
+      this.set('chatId', provisionalChatId);
+      // El chat del hilo o copia de respaldo por `sid`, o vacío hasta reconstruirlo desde el backend
       this.setChatMessages(cachedChat || []);
       this.setEvents([]);
     });
 
     try {
       const snap = await api.fetchSession(sid);
+      if (this.sid !== sid) return;
       if (snap && snap.data) {
         const d = snap.data;
         const summary = d.summary || {};
+        const serverChatId = normalizeChatId(d.chat_id) || normalizeChatId(summary.chat_id);
+        const resolvedChatId = serverChatId || provisionalChatId;
+        this.chatId = resolvedChatId;
+        const resolvedCached = cachedChat || lookupChat(resolvedChatId, sid);
 
-        this.setSession({
-          sessionId: d.session_id,
-          goal: d.goal,
-          status: d.status || 'Active',
-          agent: d.agent_name || 'CodingAgent',
-          agent_name: d.agent_name || 'CodingAgent',
-          workspace_root: d.workspace_root || d.working_directory || d.metadata?.workspace_root || null,
-          execution_mode: d.execution_mode || 'local_restricted',
-          metrics: {
-            totalDecisions: summary.total_decisions || 0,
-            allowed: summary.allowed_count || 0,
-            blocked: summary.blocked_count || 0,
-            review: summary.review_count || 0,
-          },
-          kpis: {
-            totalDecisions: summary.total_decisions || 0,
-            allowedDecisions: summary.allowed_count || 0,
-            blockedDecisions: summary.blocked_count || 0,
-            reviewDecisions: summary.review_count || 0,
-          },
-          runtime: { provider: 'JEV + LAYA', version: 'v1.0.0', latencyP50: '14ms', executionTime: 'Histórico' },
+        this.batch(() => {
+          this.set('chatId', resolvedChatId);
+          // Reinicio determinista de `maxSeq` justo antes de abrir el socket de la sesión cargada (FE-007)
+          this.set('maxSeq', 0);
+          if (resolvedCached && resolvedCached !== this.state.chatMessages) {
+            this.setChatMessages(resolvedCached);
+          }
+          this.setSession({
+            sessionId: d.session_id,
+            chatId: resolvedChatId,
+            goal: d.goal,
+            status: d.status || 'Active',
+            agent: d.agent_name || 'CodingAgent',
+            agent_name: d.agent_name || 'CodingAgent',
+            workspace_root: d.workspace_root || d.working_directory || d.metadata?.workspace_root || null,
+            execution_mode: d.execution_mode || 'local_restricted',
+            metrics: {
+              totalDecisions: summary.total_decisions || 0,
+              allowed: summary.allowed_count || 0,
+              blocked: summary.blocked_count || 0,
+              review: summary.review_count || 0,
+            },
+            kpis: {
+              totalDecisions: summary.total_decisions || 0,
+              allowedDecisions: summary.allowed_count || 0,
+              blockedDecisions: summary.blocked_count || 0,
+              reviewDecisions: summary.review_count || 0,
+            },
+            runtime: { provider: 'JEV + LAYA', version: 'v1.0.0', latencyP50: '14ms', executionTime: 'Histórico' },
+          });
         });
 
         // Reconstruir árbol si el snapshot contiene nodos
@@ -399,6 +495,7 @@ export class AgentSession {
 
         // Cargar decisiones asociadas
         const decRes = await api.fetchSessionDecisions(sid);
+        if (this.sid !== sid) return;
         if (decRes && decRes.data && Array.isArray(decRes.data)) {
           const map = {};
           const sessionMode = d.execution_mode || 'local_restricted';
@@ -464,22 +561,31 @@ export class AgentSession {
               ),
             );
           }
-          if (!cachedChat) {
+          if (!resolvedCached) {
             const rebuilt = this.deps.rebuildChat({ goal: d.goal, events: history, createdAt: d.created_at });
             if (rebuilt.length > 0) {
-              chats.chats[sid] = rebuilt;
-              chats.schedule();
+              chats.touch(resolvedChatId, rebuilt);
               this.setChatMessages(rebuilt);
             }
           }
         }
         this.log('INFO', `Sesión #${sid} cargada exitosamente.`);
       } else {
-        this.setSession((prev) => ({ ...prev, sessionId: sid }));
+        this.batch(() => {
+          this.set('maxSeq', 0);
+          this.set('chatId', provisionalChatId);
+          this.setSession((prev) => ({ ...prev, sessionId: sid, chatId: provisionalChatId }));
+        });
       }
     } catch (err) {
       console.warn('Error loading session snapshot:', err);
-      this.setSession((prev) => ({ ...prev, sessionId: sid }));
+      if (this.sid === sid) {
+        this.batch(() => {
+          this.set('maxSeq', 0);
+          this.set('chatId', provisionalChatId);
+          this.setSession((prev) => ({ ...prev, sessionId: sid, chatId: provisionalChatId }));
+        });
+      }
     }
     this.deps.ui.showLive();
   }
