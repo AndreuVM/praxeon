@@ -58,6 +58,23 @@ tienes pywebview, `praxeon app --browser` abre el navegador por defecto con el m
 con `cd web && npm ci && npm run build`. El modo servidor (`praxeon-web`) sigue disponible para despliegues remotos, con
 autenticación completa.
 
+### 📱 Acceso móvil (PWA)
+
+Puedes supervisar y controlar tus workspaces y sesiones activas desde el teléfono (iOS o Android) sin instalar apps de tiendas y sin abrir puertos en el router:
+
+1. **Conecta tu PC por HTTPS** con [Tailscale Serve](https://tailscale.com) (recomendado, privado en tu tailnet), **Cloudflare Tunnel** (sin instalar nada en el móvil) o **WireGuard + Caddy**:
+   ```powershell
+   # Ejemplo rápido con Tailscale Serve (usa el puerto de .praxeon_cache/desktop.json o 8000 con praxeon-web)
+   tailscale serve --bg 61250
+   $env:PRAXEON_ALLOWED_HOSTS  = "127.0.0.1,localhost,mi-pc.tail1234.ts.net"
+   $env:PRAXEON_TLS_TERMINATED = "1"
+   praxeon app
+   ```
+2. **Empareja desde el escritorio:** abre **Ajustes → Acceso remoto** (`Ctrl+K` → *Acceso remoto*), introduce tu URL HTTPS en **«URL HTTPS de tu túnel/VPN»**, elige el alcance del teléfono (`ver`, `controlar` o `total` con confirmación explícita para *Full Access*) y genera el **código QR de un solo uso**.
+3. **Escanea e instala la PWA:** al escanear el QR se abre PRAXEON en el navegador móvil (Workspaces, Sesiones, Chat y Aprobaciones) y puedes añadirlo a la pantalla de inicio. Desde el escritorio conservas el control total: **Pausar acceso remoto** (`503` instantáneo), revocación inmediata, notificaciones nativas en acciones *Full Access* y visor de auditoría remota.
+
+Guía completa paso a paso y solución de problemas en [`docs/REMOTE_MOBILE.md`](docs/REMOTE_MOBILE.md).
+
 ### 🧭 La interfaz: misiones, agentes y workflows
 
 La interfaz web (React) tiene nueve vistas, todas en el riel de navegación de la izquierda: *Conversación*, *Sesiones*, *Decisiones*,
@@ -290,7 +307,8 @@ praxeon/
 │   │   ├── mcp/                  # Servidor MCP nativo (stdio): expone la supervisión de PRAXEON a otros agentes
 │   │   └── mcp_client/           # Cliente MCP: consume herramientas de servidores externos (stdio, SSE, HTTP streamable)
 │   ├── desktop/                  # Aplicación de escritorio (pywebview) con servidor local autenticado
-│   ├── server/                   # Servidor FastAPI REST, WebSocket streaming, auth y rutas (sessions, agents, workflows, workspace, mcp…)
+│   ├── relay/                    # Relay WebSocket ciego autoalojado sin estado (Docker + Caddy, protocolo praxeon-relay/1)
+│   ├── server/                   # Servidor FastAPI REST, WebSocket streaming, acceso remoto (QR/alcances/E2E) y rutas (sessions, agents, workflows, workspace, mcp…)
 │   ├── evaluation/               # Framework de benchmarking y métricas de seguridad
 │   │   ├── scenarios.py          # ScenarioCatalog y generador procedural con ground truth
 │   │   ├── metrics.py            # Métricas decisionales, de ejecución física y económicas
@@ -305,7 +323,8 @@ praxeon/
 ├── landing/                      # Página de presentación (HTML, CSS y JS sin dependencias)
 ├── docs/
 │   ├── FULL_ACCESS_POLICY.md     # Política de gobernanza del modo Full Access
-│   └── MCP_CLIENT.md             # PRAXEON como cliente MCP: alta, aprobación, seguridad
+│   ├── MCP_CLIENT.md             # PRAXEON como cliente MCP: alta, aprobación, seguridad
+│   └── REMOTE_MOBILE.md          # Configuración y uso de PRAXEON en móvil (PWA, Tailscale/Cloudflare, QR, alcances)
 ├── tests/                        # 1.118 pruebas automatizadas (unitarias, integración, seguridad, MCP, OOD, contexto)
 ├── SECURITY.md                   # Política de seguridad y modelo de amenazas formal auditado
 ├── pyproject.toml                # Metadatos del proyecto, versión y dependencias
@@ -799,6 +818,7 @@ uv run pytest -q
 ## Documentación
 
 - 🛡️ **[Política de Seguridad y Modelo de Amenazas (SECURITY.md)](SECURITY.md)**
+- 📱 **[PRAXEON en móvil / Acceso remoto PWA (docs/REMOTE_MOBILE.md)](docs/REMOTE_MOBILE.md)**
 - 🔓 **[Gobernanza de Full Access (docs/FULL_ACCESS_POLICY.md)](docs/FULL_ACCESS_POLICY.md)**
 - 🔌 **[PRAXEON como cliente MCP (docs/MCP_CLIENT.md)](docs/MCP_CLIENT.md)**
 

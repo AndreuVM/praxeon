@@ -61,6 +61,7 @@ videos/
 docs/*
 !docs/MCP_CLIENT.md
 !docs/FULL_ACCESS_POLICY.md
+!docs/REMOTE_MOBILE.md
 !docs/benchmarks/
 docs/benchmarks/*
 !docs/benchmarks/agentbench.md
