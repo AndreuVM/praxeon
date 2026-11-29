@@ -1,0 +1,9 @@
+# Ejemplo de terminación TLS automática (WSS) con Caddy delante de praxeon-relay.
+# Sustituye relay.tudominio.com por tu dominio real y guarda este archivo como Caddyfile.
+
+relay.tudominio.com {
+    reverse_proxy praxeon-relay:8765 {
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto https
+    }
+}

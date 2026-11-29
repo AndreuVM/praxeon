@@ -52,6 +52,10 @@ vision = [
 pdf = [
     "pypdf>=5.0",
 ]
+# Acceso remoto E2E sobre relay autoalojado (RM-003/RM-004): ECDH/ECDSA P-256 + HKDF-SHA256 + AES-256-GCM.
+remote = [
+    "cryptography>=43.0.0",
+]
 decision-laya = [
     "laya>=0.3.0",
 ]
@@ -77,6 +81,7 @@ praxeon-server = "praxeon.server.app:start"
 praxeon-web = "praxeon.server.app:launch_web"
 praxeon-app = "praxeon.desktop.app:main"
 praxeon-mcp = "praxeon.integrations.mcp.server:main"
+praxeon-relay = "praxeon.relay.__main__:main"
 # Legacy aliases (deprecated, scheduled for removal in v2.0)
 jev-nav = "praxeon.legacy_cli:jev_nav_main"
 jev-live = "praxeon.legacy_cli:jev_live_main"
@@ -140,7 +145,7 @@ ignore = ["UP042"]
 # Etapa 1 (AUD-12): el núcleo de decisión y ejecución sin errores en modo normal. Etapa 2 (AUD-23): también praxeon/server.
 # Siguiente: --strict paquete a paquete. Las dependencias sin tipos se tratan como Any.
 python_version = "3.11"
-files = ["praxeon/domain", "praxeon/policy", "praxeon/runtime", "praxeon/server", "praxeon/core/pipeline.py"]
+files = ["praxeon/domain", "praxeon/policy", "praxeon/runtime", "praxeon/server", "praxeon/relay", "praxeon/core/pipeline.py"]
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_unused_ignores = true
@@ -150,7 +155,7 @@ warn_redundant_casts = true
 # Para añadir un paquete: que `mypy --strict <paquete>` dé 0 errores (también con `--platform linux`, que es el de CI) y añadir
 # su patrón aquí. Con esto queda todo el paquete que mypy comprueba en CI.
 [[tool.mypy.overrides]]
-module = ["praxeon.domain.*", "praxeon.policy.*", "praxeon.runtime.*", "praxeon.server.*", "praxeon.core.pipeline"]
+module = ["praxeon.domain.*", "praxeon.policy.*", "praxeon.runtime.*", "praxeon.server.*", "praxeon.relay.*", "praxeon.core.pipeline"]
 disallow_any_generics = true
 disallow_subclassing_any = true
 disallow_untyped_calls = true

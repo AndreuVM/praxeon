@@ -1,0 +1,52 @@
+# Despliegue autoalojado del relay ciego de PRAXEON (D8 · AR-08 · RM-003).
+# Uso:
+#   1) Copia Caddyfile.example -> Caddyfile con tu dominio TLS.
+#   2) Exporta PRAXEON_RELAY_HOST_TOKEN (secreto >= 32 bytes aleatorios).
+#   3) docker compose -f praxeon/relay/docker-compose.yml up -d --build
+
+services:
+  praxeon-relay:
+    build:
+      context: ../..
+      dockerfile: praxeon/relay/Dockerfile
+    container_name: praxeon-relay
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      PRAXEON_RELAY_HOST: "0.0.0.0"
+      PRAXEON_RELAY_PORT: "8765"
+      PRAXEON_RELAY_HOST_TOKEN: "${PRAXEON_RELAY_HOST_TOKEN:?Configura PRAXEON_RELAY_HOST_TOKEN}"
+      PRAXEON_RELAY_HOST_ALLOWLIST: "${PRAXEON_RELAY_HOST_ALLOWLIST:-}"
+      PRAXEON_RELAY_ALLOWED_ORIGINS: "${PRAXEON_RELAY_ALLOWED_ORIGINS:-}"
+      PRAXEON_RELAY_MAX_FRAME_BYTES: "${PRAXEON_RELAY_MAX_FRAME_BYTES:-1048576}"
+      PRAXEON_RELAY_MAX_QUEUE_FRAMES: "${PRAXEON_RELAY_MAX_QUEUE_FRAMES:-64}"
+      PRAXEON_RELAY_MAX_QUEUE_BYTES: "${PRAXEON_RELAY_MAX_QUEUE_BYTES:-4194304}"
+      PRAXEON_RELAY_IDLE_TIMEOUT: "${PRAXEON_RELAY_IDLE_TIMEOUT:-180}"
+    expose:
+      - "8765"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: praxeon-relay-tls
+    restart: unless-stopped
+    depends_on:
+      - praxeon-relay
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
