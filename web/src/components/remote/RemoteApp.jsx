@@ -189,30 +189,53 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
     }
   }, [selectedWsPath, loadSessionsForWorkspace]);
 
-  // Escuchar eventos globales de pausa / revocación y reactivación al volver la PWA del segundo plano
+  // Escuchar eventos globales de pausa / revocación, recuperación de red (online) y reactivación desde segundo plano
   useEffect(() => {
     const onPausedEvent = () => setPausedBanner(true);
     const onRevokedEvent = () => setRevokedState(true);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible' && !revokedState) {
-        api.fetchMe().then((res) => {
-          if (res.ok) {
-            setPausedBanner(false);
-            agent.stream?.reconnectNow?.();
-          } else if (res.status === 503) {
-            setPausedBanner(true);
-          } else if (res.status === 401) {
-            setRevokedState(true);
+
+    const recoverConnection = async () => {
+      if (revokedState) return;
+      const res = await api.fetchMe();
+      if (res.ok) {
+        setPausedBanner(false);
+        // Recuperación de huecos (gap recovery) por REST antes/junto con la reconexión WS
+        const st = agent.getState();
+        const sid = st.session?.sessionId;
+        if (sid && sid !== 'ready') {
+          try {
+            const missed = await api.fetchEvents(sid, 1, 200, st.maxSeq || 0);
+            const list = missed?.data?.events || [];
+            for (const ev of list) {
+              agent.onMessage({ action: 'event', data: ev });
+            }
+          } catch {
+            // el stream WS completará la sincronización con after_sequence
           }
-        });
+        }
+        agent.stream?.reconnectNow?.();
+      } else if (res.status === 503) {
+        setPausedBanner(true);
+      } else if (res.status === 401) {
+        setRevokedState(true);
       }
     };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') recoverConnection();
+    };
+    const onOnline = () => {
+      recoverConnection();
+    };
+
     window.addEventListener('praxeon:remote-paused', onPausedEvent);
     window.addEventListener('praxeon:remote-revoked', onRevokedEvent);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('praxeon:remote-paused', onPausedEvent);
       window.removeEventListener('praxeon:remote-revoked', onRevokedEvent);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [agent, revokedState]);

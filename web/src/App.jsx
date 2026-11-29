@@ -152,6 +152,7 @@ export default function App() {
 
 function DesktopApp() {
   const [activeNav, setActiveNav] = useState('live');
+  const [settingsTab, setSettingsTab] = useState(null);
   const [sessionsList, setSessionsList] = useState([]);
 
   const [runtimeActive, setRuntimeActive] = useState(true);
@@ -582,6 +583,7 @@ function DesktopApp() {
       .filter((w) => w.exists && w.path !== workspace?.path)
       .map((w) => ({ id: `workspace-${w.path}`, group: 'Workspaces', label: `Ir a ${w.name}${w.slot ? ` (Alt+${w.slot})` : ''}`, icon: FolderOpen, run: () => switchWorkspace(w.path) })),
     { id: 'api-key', group: 'Proyecto y cuenta', label: 'Configurar la clave de API', icon: KeyRound, run: () => setIsAuthModalOpen(true) },
+    { id: 'remote-access', group: 'Proyecto y cuenta', label: 'Acceso remoto (móvil y QR)', icon: KeyRound, run: () => { setSettingsTab('remote'); setActiveNav('settings'); } },
     ...NAV_ITEMS.filter((i) => i.id !== 'live').map((i) => ({ id: `view-${i.id}`, group: 'Vistas', label: i.label, icon: i.icon, run: () => setActiveNav(i.id) })),
   ];
 
@@ -740,6 +742,7 @@ function DesktopApp() {
               {activeNav === 'settings' && (
                 <SettingsView
                   missionConfig={missionConfig}
+                  initialTab={settingsTab}
                   onConfigChange={(update) => {
                     setDefaultConfig(withoutAgyTools(update));  // valores por defecto de los paneles nuevos…
                     live.setMissionConfig(update);            // …y el panel enfocado, como antes con un solo panel

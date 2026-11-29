@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import WorkspaceField from '../workspace/WorkspaceField';
 import WebAccessPanel from '../WebAccessPanel';
+import RemoteAccessPanel from '../RemoteAccessPanel';
 import {
   Save,
   Check,
@@ -52,6 +53,7 @@ const DEFAULT_SETTINGS = {
 export default function SettingsView({
   _missionConfig = {},
   onConfigChange,
+  initialTab = null,
 }) {
   const [settings, setSettings] = useState(() => {
     try {
@@ -71,7 +73,11 @@ export default function SettingsView({
   const [authStatus, setAuthStatus] = useState(null);
 
   const [saved, setSaved] = useState(false);
-  const [activeTab, setActiveTab] = useState('auth');
+  const [activeTab, setActiveTab] = useState(initialTab || 'auth');
+
+  useEffect(() => {
+    if (initialTab) setActiveTab(initialTab);
+  }, [initialTab]);
 
   const handleChange = (key, value) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
@@ -180,6 +186,7 @@ export default function SettingsView({
       <div className="tabs" role="tablist" aria-label="Secciones de ajustes" style={{ borderBottom: '1px solid var(--line)', flexWrap: 'wrap' }}>
         {[
           { id: 'auth', label: 'Autenticación' },
+          { id: 'remote', label: 'Acceso remoto' },
           { id: 'supervisor', label: 'Supervisor y bucles' },
           { id: 'models', label: 'Modelos y endpoints' },
           { id: 'web', label: 'Internet' },
@@ -450,6 +457,7 @@ export default function SettingsView({
 
         {/* Tab 2: Proveedores LLM & Endpoints */}
         {activeTab === 'web' && <WebAccessPanel />}
+        {activeTab === 'remote' && <RemoteAccessPanel />}
 
         {activeTab === 'models' && (
           <div style={{

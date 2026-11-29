@@ -177,4 +177,64 @@ describe('remote authFetch, operator token y WS', () => {
     expect(openedUrls).toHaveLength(1);
     expect(openedUrls[0]).toBe('wss://pc.tail.ts.net/v1/sessions/s-42/stream?after_sequence=7&ticket=wst_remote_999');
   });
+
+  it('usa el after_sequence más reciente en onopen/reconnectNow y detiene reconexión si el dispositivo fue revocado (1008)', async () => {
+    setRemoteAuthActive(true);
+    let seq = 5;
+    const sockets = [];
+    const sent = [];
+    const statuses = [];
+
+    globalThis.fetch = vi.fn(async (url) => {
+      if (url === '/v1/sessions/s-99/ws-ticket') {
+        return makeResponse(200, { ticket: `wst_${sockets.length}` });
+      }
+      return makeResponse(200, {});
+    });
+
+    globalThis.WebSocket = class FakeWS {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        sockets.push(this);
+      }
+      send(msg) {
+        sent.push(JSON.parse(msg));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    };
+    globalThis.WebSocket.OPEN = 1;
+    globalThis.WebSocket.CONNECTING = 0;
+
+    const handle = createWebSocketStream('s-99', () => {}, (st) => statuses.push(st), () => seq);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sockets).toHaveLength(1);
+
+    // Simular que REST rellenó hasta la secuencia 12 antes de completarse onopen
+    seq = 12;
+    sockets[0].onopen?.();
+    expect(sent[0]).toEqual({ action: 'sync', after_sequence: 12 });
+
+    // Cierre 1008 por pausa -> dispara evento de pausa
+    sockets[0].onclose?.({ code: 1008, reason: 'Acceso remoto pausado desde el escritorio.' });
+    expect(statuses).toContain('paused');
+    expect(events.some((e) => e.type === 'praxeon:remote-paused')).toBe(true);
+
+    // Reconexión inmediata tras reanudar
+    seq = 19;
+    handle.reconnectNow();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    expect(sockets[sockets.length - 1].url).toContain('after_sequence=19');
+
+    // Cierre 1008 por revocación -> dispara evento de revocación y NO reintenta
+    const countBeforeRevoke = sockets.length;
+    sockets[sockets.length - 1].onclose?.({ code: 1008, reason: 'Dispositivo revocado desde el escritorio.' });
+    expect(statuses).toContain('revoked');
+    expect(events.some((e) => e.type === 'praxeon:remote-revoked')).toBe(true);
+    handle.close();
+    expect(sockets.length).toBe(countBeforeRevoke);
+  });
 });

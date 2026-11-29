@@ -596,8 +596,9 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
       ws.onopen = () => {
         backoffMs = 2000;
         onStatusChange?.('connected');
-        // Mensaje de inicialización / sync compatible con el servidor
-        ws.send(JSON.stringify({ action: 'sync', after_sequence: lastSeq }));
+        // Usar siempre la secuencia más reciente al completar el handshake para gap recovery sin huecos
+        const latestSeq = typeof getLastSequence === 'function' ? (getLastSequence() || 0) : (getLastSequence || 0);
+        ws.send(JSON.stringify({ action: 'sync', after_sequence: latestSeq }));
       };
 
       ws.onmessage = (event) => {
@@ -661,11 +662,16 @@ export function createWebSocketStream(sessionId, onMessage, onStatusChange, getL
         reconnectTimer = null;
       }
       backoffMs = 2000;
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        try { ws.close(); } catch { /* noop */ }
-      } else {
-        connect();
+      const prev = ws;
+      ws = null;
+      if (prev) {
+        prev.onopen = null;
+        prev.onmessage = null;
+        prev.onerror = null;
+        prev.onclose = null;
+        try { prev.close(); } catch { /* noop */ }
       }
+      connect();
     },
     close: () => {
       isClosedManually = true;
