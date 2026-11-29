@@ -107,8 +107,15 @@ class SystemNotifier:
 
 
 def describe_event(event: RuntimeEvent) -> tuple[str, str]:
-    """Título y cuerpo legibles para un evento `approval.requested`."""
+    """Título y cuerpo legibles para eventos notificables (`approval.requested`, `remote.full_access_activity`)."""
     payload: dict[str, Any] = event.payload or {}
+    if event.type == EventType.REMOTE_FULL_ACCESS_ACTIVITY:
+        device = str(payload.get("device_name") or payload.get("device_id") or "Dispositivo remoto")
+        action = str(payload.get("action") or "actividad Full Access")
+        workspace = str(payload.get("workspace") or "").strip()
+        ws_label = workspace.rstrip("\\/").rsplit("\\", 1)[-1].rsplit("/", 1)[-1] if workspace else ""
+        location = f" en {ws_label}" if ws_label else ""
+        return f"Full Access remoto · {device}", f"{action}{location} ({event.session_id})"
     if payload.get("execution_id") or payload.get("source") == "workflow":
         subject = payload.get("node_name") or payload.get("tool") or event.node_id or "nodo"
         detail = payload.get("prompt") or payload.get("reason") or "Un nodo del workflow espera tu aprobación."
@@ -160,6 +167,9 @@ class ApprovalNotifier:
                 self._on_requested(event)
             elif event.type == EventType.APPROVAL_COMPLETED:
                 self._on_completed(event)
+            elif event.type == EventType.REMOTE_FULL_ACCESS_ACTIVITY:
+                title, body = describe_event(event)
+                self.notifier.notify(title, body)
         except Exception:  # un fallo de notificación nunca debe afectar al runtime
             logger.warning("Error procesando evento de aprobación", exc_info=True)
 

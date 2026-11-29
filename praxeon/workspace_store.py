@@ -263,6 +263,56 @@ def get_previous_workspace() -> str | None:
     return previous if previous and os.path.isdir(previous) else None
 
 
+def list_known_workspaces() -> list[dict[str, Any]]:
+    """Lista completa de workspaces conocidos (favoritos, recientes y activo/por defecto), sin duplicados ni mutaciones."""
+    current_path, _ = resolve_default_workspace()
+    current_key = _key(os.path.realpath(current_path)) if os.path.exists(current_path) else _key(current_path)
+    recent = list_recent()
+    seen: set[str] = set()
+    known: list[dict[str, Any]] = []
+    for item in recent:
+        p = str(item["path"])
+        k = _key(os.path.realpath(p)) if os.path.exists(p) else _key(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        known.append({**item, "is_current": k == current_key})
+    if current_key not in seen:
+        known.insert(
+            0,
+            {
+                "path": current_path,
+                "name": os.path.basename(current_path.rstrip("\\/")) or current_path,
+                "folder": os.path.basename(current_path.rstrip("\\/")) or current_path,
+                "alias": None,
+                "pinned": False,
+                "slot": None,
+                "exists": os.path.isdir(current_path),
+                "last_used": None,
+                "is_current": True,
+            },
+        )
+    return known
+
+
+def resolve_known_workspace(path: str) -> str:
+    """Valida que `path` sea una carpeta existente y pertenezca a los workspaces conocidos (sin mutar `current`).
+
+    Lanza `ValueError` si la ruta no es una carpeta válida o `PermissionError` si no es un workspace conocido.
+    """
+    norm, reason = validate_directory(path)
+    if reason:
+        raise ValueError(reason)
+    target_real = _key(os.path.realpath(norm))
+    for item in list_known_workspaces():
+        item_path = str(item["path"])
+        if not os.path.isdir(item_path):
+            continue
+        if _key(os.path.realpath(item_path)) == target_real:
+            return item_path
+    raise PermissionError("El workspace indicado no pertenece a los workspaces conocidos del escritorio.")
+
+
 def describe_workspace() -> dict[str, Any]:
     path, source = resolve_default_workspace()
     with _lock:
@@ -274,6 +324,7 @@ def describe_workspace() -> dict[str, Any]:
         "exists": os.path.isdir(path),
         "hints": project_hints(path),
         "recent": list_recent(),
+        "known": list_known_workspaces(),
         "previous": get_previous_workspace(),
     }
 

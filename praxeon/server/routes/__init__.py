@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends
 
 from praxeon.server.auth_deps import require_route_permission
+from praxeon.server.remote_policy import require_local_only
 from praxeon.server.services.auth_service import Permission as P
 from praxeon.server.routes.agents import router as agents_router
 from praxeon.server.routes.auth import auth_router
@@ -16,7 +17,9 @@ from praxeon.server.routes.remote import router as remote_router
 from praxeon.server.routes.sessions import router as sessions_router
 from praxeon.server.routes.skills import router as skills_router
 from praxeon.server.routes.web import router as web_router
+from praxeon.server.routes.workflows import approvals_router as workflow_approvals_router
 from praxeon.server.routes.workflows import router as workflows_router
+from praxeon.server.routes.workspace import attachments_router as workspace_attachments_router
 from praxeon.server.routes.workspace import router as workspace_router
 
 api_router = APIRouter()
@@ -29,10 +32,12 @@ api_router.include_router(events_router, dependencies=[Depends(require_route_per
 api_router.include_router(health_router)
 api_router.include_router(metrics_router, dependencies=[Depends(require_route_permission(P.METRICS_READ, P.ADMIN_SETTINGS))])
 api_router.include_router(providers_router, dependencies=[Depends(require_route_permission(P.AGENT_READ, P.ADMIN_SETTINGS))])
+api_router.include_router(workflow_approvals_router, dependencies=[Depends(require_route_permission(P.WORKFLOW_READ, P.SESSION_EXECUTE))])
 api_router.include_router(workflows_router, dependencies=[Depends(require_route_permission(P.WORKFLOW_READ, P.WORKFLOW_WRITE))])
-api_router.include_router(mcp_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS))])
-api_router.include_router(skills_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS))])
-api_router.include_router(web_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS))])
+api_router.include_router(mcp_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
+api_router.include_router(skills_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
+api_router.include_router(web_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
+api_router.include_router(workspace_attachments_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(workspace_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.ADMIN_SETTINGS))])
 
 

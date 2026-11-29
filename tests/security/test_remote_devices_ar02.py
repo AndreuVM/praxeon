@@ -213,9 +213,10 @@ def test_scopes_rbac_boundaries_and_total_operator_token_separation(remote_env):
     assert client.get("/v1/sessions", headers=h_ver).status_code == 200
     assert client.post("/v1/sessions", json={"goal": "intento lectura"}, headers=h_ver).status_code == 403
 
-    # `controlar` lee y crea sesiones, pero no muta workspace (ADMIN_SETTINGS)
+    # `controlar` lee y crea sesiones (indicando workspace conocido), pero no muta workspace (ADMIN_SETTINGS)
+    known_ws = client.get("/v1/workspace", headers=h_ctrl).json()["data"]["path"]
     assert client.get("/v1/sessions", headers=h_ctrl).status_code == 200
-    assert client.post("/v1/sessions", json={"goal": "mision controlar"}, headers=h_ctrl).status_code == 201
+    assert client.post("/v1/sessions", json={"goal": "mision controlar", "workspace_root": known_ws}, headers=h_ctrl).status_code == 201
     assert client.put("/v1/workspace", json={"path": "."}, headers=h_ctrl).status_code == 403
 
     # `total` obtiene un remote_operator_token único distinto de las claves locales y nunca expuesto al listar

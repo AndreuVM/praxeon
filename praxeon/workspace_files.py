@@ -320,14 +320,20 @@ def rename_entry(rel_path: str, new_rel_path: str) -> dict[str, Any]:
     return {"rel_path": _rel(dest, root), "old_rel_path": _rel(source, root)}
 
 
-def save_upload(rel_path: str, chunks: Iterable[bytes], overwrite: bool = False, max_bytes: int = MAX_UPLOAD_BYTES) -> dict[str, Any]:
+def save_upload(
+    rel_path: str,
+    chunks: Iterable[bytes],
+    overwrite: bool = False,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    root: Path | None = None,
+) -> dict[str, Any]:
     """Guarda un archivo subido (arrastrar y soltar) en `rel_path`, creando las carpetas intermedias dentro del workspace.
 
     Escribe en un temporal y lo renombra al terminar: un corte a mitad de subida nunca deja un archivo a medias.
     WorkspaceExists si ya existe y no se pidió sobrescribir; WorkspaceTooLarge si supera `max_bytes`.
     """
-    root = workspace_root()
-    target = _entry_path(rel_path, root)
+    resolved_root = root.resolve() if root is not None else workspace_root()
+    target = _entry_path(rel_path, resolved_root)
     exists = os.path.lexists(target)
     if exists and not overwrite:
         raise WorkspaceExists("Ya existe un archivo o carpeta con ese nombre.")
@@ -347,4 +353,4 @@ def save_upload(rel_path: str, chunks: Iterable[bytes], overwrite: bool = False,
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
-    return {"rel_path": _rel(target, root), "size": size, "replaced": exists}
+    return {"rel_path": _rel(target, resolved_root), "size": size, "replaced": exists}

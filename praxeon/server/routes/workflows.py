@@ -1,10 +1,12 @@
 """Rutas REST para el Editor Visual y Motor de Orquestación de Workflows (praxeon/server/routes/workflows.py) (F6-04)."""
 
 from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from praxeon.server.auth_deps import get_current_tenant
+from praxeon.server.dependencies import RuntimeApplicationService, get_runtime_service
+from praxeon.server.remote_policy import emit_remote_full_access_activity, enforce_remote_session_permission
 from praxeon.server.services.auth_service import TenantContext
 from praxeon.server.services.workflow_service import WorkflowService
 from praxeon.server.schemas.common import APIResponse
@@ -19,6 +21,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/workflows", tags=["Workflows"])
+approvals_router = APIRouter(prefix="/v1/workflows", tags=["Workflows"])
 
 # Instancia de fallback del servicio de editor
 _editor_service = WorkflowEditorService()
@@ -374,33 +377,90 @@ def cancel_execution(execution_id: str) -> APIResponse[dict[str, Any]]:
     return APIResponse(data=execution.to_dict())
 
 
-@router.post("/executions/{execution_id}/nodes/{node_id}/approve", response_model=APIResponse[dict[str, Any]])
+def _execution_is_full_access(runtime: RuntimeApplicationService, execution_id: str) -> tuple[bool, str | None, str | None]:
+    svc = runtime.get_workflow_service()
+    engine = svc.scheduler.get_active_engines().get(execution_id)
+    execution = engine.get_execution() if engine else svc.get_execution(execution_id)
+    if execution is None:
+        return False, None, None
+    variables = getattr(execution, "variables", None) or {}
+    meta = getattr(execution, "metadata", None) or {}
+    sid = variables.get("session_id") or meta.get("session_id")
+    mode = str(variables.get("execution_mode") or meta.get("execution_mode") or "").lower()
+    ws = variables.get("workspace_root") or meta.get("workspace_root")
+    if sid:
+        sess = runtime.get_session(str(sid))
+        if sess:
+            raw_meta = sess.get("metadata")
+            s_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            mode = str(sess.get("execution_mode") or s_meta.get("execution_mode") or mode).lower()
+            ws = s_meta.get("workspace_root") or s_meta.get("working_directory") or ws
+    return mode == "full_access", (str(sid) if sid else None), (str(ws) if ws else None)
+
+
+@approvals_router.post("/executions/{execution_id}/nodes/{node_id}/approve", response_model=APIResponse[dict[str, Any]])
 def approve_execution_node(
     execution_id: str,
     node_id: str,
     payload: ApproveNodeRequest,
+    request: Request = None,  # type: ignore[assignment]
+    runtime: RuntimeApplicationService = Depends(get_runtime_service),
     tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[dict[str, Any]]:
     """Aprueba o rechaza un nodo en espera de una ejecución activa."""
-    ok = _workflow_service().approve_execution_node(
+    is_fa, sid, ws = _execution_is_full_access(runtime, execution_id)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        runtime.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=bool(is_fa and payload.approved),
+    )
+    ok = runtime.get_workflow_service().approve_execution_node(
         execution_id, node_id, payload.approved, payload.comment, approver_id=tenant.user_id
     )
     if ok is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ejecución no activa.")
+    if remote_ctx is not None and is_fa:
+        verb = "Aprobó nodo de workflow Full Access" if payload.approved else "Rechazó nodo de workflow Full Access"
+        emit_remote_full_access_activity(runtime, remote_ctx, session_id=sid or execution_id, action=verb, workspace=ws)
     return APIResponse(data={"success": ok, "execution_id": execution_id, "node_id": node_id})
 
 
-@router.post("/executions/{execution_id}/nodes/{node_id}/resolve", response_model=APIResponse[dict[str, Any]])
-def resolve_failed_node(execution_id: str, node_id: str, payload: ResolveFailedNodeRequest) -> APIResponse[dict[str, Any]]:
+@approvals_router.post("/executions/{execution_id}/nodes/{node_id}/resolve", response_model=APIResponse[dict[str, Any]])
+def resolve_failed_node(
+    execution_id: str,
+    node_id: str,
+    payload: ResolveFailedNodeRequest,
+    request: Request = None,  # type: ignore[assignment]
+    runtime: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
+) -> APIResponse[dict[str, Any]]:
     """Decide qué hacer con un nodo fallido de una misión con workflow: retry | skip | abort."""
+    is_fa, sid, ws = _execution_is_full_access(runtime, execution_id)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        runtime.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=bool(is_fa and payload.action != "abort"),
+    )
     try:
-        ok = _workflow_service().resolve_failed_node(execution_id, node_id, payload.action)
+        ok = runtime.get_workflow_service().resolve_failed_node(execution_id, node_id, payload.action)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if ok is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ejecución no activa.")
     if not ok:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="El nodo no está esperando una decisión.")
+    if remote_ctx is not None and is_fa:
+        emit_remote_full_access_activity(
+            runtime,
+            remote_ctx,
+            session_id=sid or execution_id,
+            action=f"Resolvió nodo fallido Full Access ({payload.action})",
+            workspace=ws,
+        )
     return APIResponse(data={"execution_id": execution_id, "node_id": node_id, "action": payload.action})
 
 

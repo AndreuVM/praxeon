@@ -2,14 +2,22 @@
 
 from datetime import UTC, datetime
 import os
-from praxeon.server.auth_deps import get_current_tenant
-from praxeon.server.services.auth_service import TenantContext, constant_time_equals
+from pathlib import Path
 from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from praxeon import agy_tools, attachments, vision, workspace_files
 from praxeon.agent_llm import PROVIDER_PRESETS
+from praxeon.server.auth_deps import get_current_tenant
 from praxeon.server.dependencies import RuntimeApplicationService, get_runtime_service
+from praxeon.server.remote_policy import (
+    emit_remote_full_access_activity,
+    enforce_remote_session_permission,
+    is_remote_caller,
+    require_local_only,
+    resolve_workspace_for_request,
+    workspace_matches,
+)
 from praxeon.server.runtime_service.mission_runtime import MissionLimitError
 from praxeon.server.schemas.action import ProposeActionRequest
 from praxeon.server.schemas.common import APIResponse
@@ -20,6 +28,7 @@ from praxeon.server.schemas.session import (
     SessionSnapshotResponse,
     SessionSummaryResponse,
 )
+from praxeon.server.services.auth_service import TenantContext, constant_time_equals
 
 router = APIRouter(prefix="/v1/sessions", tags=["Sessions"])
 
@@ -47,7 +56,12 @@ def ensure_full_access_available(execution_mode: str | None, service: Any) -> No
         )
 
 
-def agy_tools_selection(req: RunMissionRequest, tenant: TenantContext | None = None) -> tuple[list[str], dict[str, Any] | None]:
+def agy_tools_selection(
+    req: RunMissionRequest,
+    tenant: TenantContext | None = None,
+    *,
+    explicit_workspace: str | None = None,
+) -> tuple[list[str], dict[str, Any] | None]:
     """Grupos de herramientas de agy pedidos, ya validados y CONFIRMADOS (con doble confirmación si son críticos; 400 si no)."""
     if not req.agy_tools:
         return [], None
@@ -61,12 +75,13 @@ def agy_tools_selection(req: RunMissionRequest, tenant: TenantContext | None = N
                 critical_confirmed=bool(req.agy_tools_critical_confirmed),
             )
         )
+        effective_ws = explicit_workspace or req.workspace_root or req.workspace
         active = workspace_files.workspace_root()
         if any(agy_tools.GROUPS[g].needs_images for g in chosen):
-            if req.workspace_root and os.path.realpath(req.workspace_root) != os.path.realpath(active):
+            if effective_ws and os.path.realpath(effective_ws) != os.path.realpath(active):
                 raise ValueError("Las imágenes generadas se guardan en el workspace activo y esta misión usa otra carpeta.")
         if agy_tools.needs_workspace(chosen):
-            target_ws = req.workspace_root or str(active)
+            target_ws = effective_ws or str(active)
             if not os.path.isdir(target_ws):
                 raise ValueError("La carpeta de trabajo indicada para las herramientas de agy no existe.")
     except (ValueError, workspace_files.WorkspacePathError) as exc:
@@ -98,21 +113,29 @@ def agy_tools_selection(req: RunMissionRequest, tenant: TenantContext | None = N
     return chosen, audit
 
 
-def attachments_prompt_block(req: RunMissionRequest) -> tuple[str | None, list[str]]:
+def attachments_prompt_block(
+    req: RunMissionRequest,
+    *,
+    explicit_workspace: str | None = None,
+) -> tuple[str | None, list[str]]:
     """Bloque de adjuntos del mensaje y rutas de sus imágenes, validados en el servidor.
 
-    400 si algún adjunto no es válido, si la misión usa otro workspace o si hay imágenes y el modelo no las admite (nunca se envían a ciegas).
+    400 si algún adjunto no es válido, si la misión usa otro workspace (en local sin workspace explícito) o si hay imágenes y el modelo no las admite.
     """
     if not req.attachments:
         return None, []
     if len(req.attachments) > attachments.limits()["max_files"]:
         raise HTTPException(status_code=400, detail=f"Demasiados adjuntos: el máximo es {attachments.limits()['max_files']} por mensaje.")
     try:
-        active = workspace_files.workspace_root()
-        if req.workspace_root and os.path.realpath(req.workspace_root) != os.path.realpath(active):
-            raise workspace_files.WorkspacePathError("Los adjuntos se guardan en el workspace activo y esta misión usa otra carpeta.")
-        block = attachments.build_prompt_block(req.attachments)
-        images = attachments.image_paths(req.attachments)
+        attach_root: Path | None = None
+        if explicit_workspace:
+            attach_root = Path(explicit_workspace)
+        else:
+            active = workspace_files.workspace_root()
+            if req.workspace_root and os.path.realpath(req.workspace_root) != os.path.realpath(active):
+                raise workspace_files.WorkspacePathError("Los adjuntos se guardan en el workspace activo y esta misión usa otra carpeta.")
+        block = attachments.build_prompt_block(req.attachments, root=attach_root)
+        images = attachments.image_paths(req.attachments, root=attach_root)
     except workspace_files.WorkspaceTooLarge as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except workspace_files.WorkspacePathError as exc:
@@ -126,17 +149,65 @@ def attachments_prompt_block(req: RunMissionRequest) -> tuple[str | None, list[s
     return block, images
 
 
+def _session_is_full_access(service: RuntimeApplicationService, session_id: str) -> tuple[bool, str | None]:
+    sess = service.get_session(session_id)
+    if not sess:
+        return False, None
+    raw_meta = sess.get("metadata")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    mode = str(sess.get("execution_mode") or meta.get("execution_mode") or "").lower()
+    ws = meta.get("workspace_root") or meta.get("working_directory")
+    return mode == "full_access", (str(ws) if ws else None)
+
+
 @router.post("/run", response_model=APIResponse[SessionSummaryResponse], status_code=status.HTTP_201_CREATED)
 def run_mission(
     req: RunMissionRequest,
+    request: Request = None,  # type: ignore[assignment]  # FastAPI lo inyecta por su clase
     service: RuntimeApplicationService = Depends(get_runtime_service),
     tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[SessionSummaryResponse]:
     """Inicia una nueva misión interactiva con ejecución y supervisión en tiempo real."""
+    remote = is_remote_caller(request, tenant)
+    existing_fa, existing_ws = _session_is_full_access(service, req.session_id) if req.session_id else (False, None)
+    requested_ws = req.workspace_root or req.workspace or (existing_ws if remote else None)
+    resolved_ws = resolve_workspace_for_request(
+        requested_ws,
+        is_remote=remote,
+        required_for_remote=True,
+        require_known_always=bool(req.workspace and not req.workspace_root),
+    )
+
+    is_fa = (req.execution_mode or "").lower() == "full_access" or existing_fa
+    has_critical_agy = bool(req.agy_tools and agy_tools.critical_groups(req.agy_tools))
+    needs_total = is_fa or has_critical_agy
+    double_ok = (bool(req.full_access_confirmed) if is_fa else True) and (
+        bool(req.agy_tools_critical_confirmed) if has_critical_agy else True
+    )
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=needs_total,
+        require_operator_token=needs_total,
+        double_confirmed=double_ok,
+    )
+
     ensure_full_access_available(req.execution_mode, service)
     full_access_authorized = is_full_access_authorized(req.execution_mode, req.full_access_confirmed)
-    prompt_context, image_paths = attachments_prompt_block(req)
-    agy_groups, agy_audit = agy_tools_selection(req, tenant)
+    prompt_context, image_paths = attachments_prompt_block(req, explicit_workspace=resolved_ws if remote else None)
+    agy_groups, agy_audit = agy_tools_selection(req, tenant, explicit_workspace=resolved_ws if remote else None)
+    mission_meta: dict[str, Any] = {
+        "created_by": f"remote:{remote_ctx.device_id}" if remote_ctx else "api_client",
+        "full_access_authorized_by_operator": full_access_authorized,
+        "require_step_confirmation": bool(req.require_step_confirmation),
+        **({"agy_tools_audit": agy_audit} if agy_audit else {}),
+    }
+    if remote_ctx is not None:
+        mission_meta["remote_device_id"] = remote_ctx.device_id
+        mission_meta["remote_device_name"] = remote_ctx.device_name
+        mission_meta["remote_scope"] = remote_ctx.scope.value
+        mission_meta["remote_transport"] = remote_ctx.transport
     try:
         meta = service.start_mission(
             workflow_id=req.workflow_id,
@@ -144,7 +215,7 @@ def run_mission(
             session_id=req.session_id,
             agent_name=req.agent_name or "CodingAgent",
             execution_mode=req.execution_mode,
-            workspace_root=req.workspace_root,
+            workspace_root=resolved_ws,
             llm_provider=req.llm_provider or "simulator",
             llm_model=req.llm_model,
             reasoning_level=req.reasoning_level,
@@ -163,17 +234,22 @@ def run_mission(
             prompt_context=prompt_context,
             image_paths=image_paths,
             agy_tools=agy_groups,
-            metadata={
-                "created_by": "api_client",
-                "full_access_authorized_by_operator": full_access_authorized,
-                "require_step_confirmation": bool(req.require_step_confirmation),
-                **({"agy_tools_audit": agy_audit} if agy_audit else {}),
-            },
+            metadata=mission_meta,
         )
     except MissionLimitError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if remote_ctx is not None and needs_total:
+        emit_remote_full_access_activity(
+            service,
+            remote_ctx,
+            session_id=str(meta["session_id"]),
+            action="Inició misión Full Access" if is_fa else "Activó herramientas críticas agy",
+            workspace=resolved_ws,
+        )
+
     summary = service.get_session_summary(meta["session_id"])
     if not summary:
         raise HTTPException(status_code=500, detail="Error inicializando el resumen de la misión.")
@@ -183,36 +259,60 @@ def run_mission(
 @router.post("/{session_id}/pause", response_model=APIResponse[dict[str, Any]])
 def pause_mission(
     session_id: str,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[dict[str, Any]]:
     """Pausa temporalmente una misión en ejecución."""
+    is_fa, ws = _session_is_full_access(service, session_id)
+    remote_ctx = enforce_remote_session_permission(
+        request, tenant, service.get_remote_device_service(), is_full_access=is_fa
+    )
     ok = service.pause_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if remote_ctx is not None and is_fa:
+        emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Pausó sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Paused"})
 
 
 @router.post("/{session_id}/resume", response_model=APIResponse[dict[str, Any]])
 def resume_mission(
     session_id: str,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[dict[str, Any]]:
     """Reanuda una misión pausada."""
+    is_fa, ws = _session_is_full_access(service, session_id)
+    remote_ctx = enforce_remote_session_permission(
+        request, tenant, service.get_remote_device_service(), is_full_access=is_fa
+    )
     ok = service.resume_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if remote_ctx is not None and is_fa:
+        emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Reanudó sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Resumed"})
 
 
 @router.post("/{session_id}/stop", response_model=APIResponse[dict[str, Any]])
 def stop_mission(
     session_id: str,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[dict[str, Any]]:
     """Detiene definitivamente una misión en ejecución."""
+    is_fa, ws = _session_is_full_access(service, session_id)
+    remote_ctx = enforce_remote_session_permission(
+        request, tenant, service.get_remote_device_service(), is_full_access=is_fa
+    )
     ok = service.stop_mission(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Misión activa para sesión '{session_id}' no encontrada.")
+    if remote_ctx is not None and is_fa:
+        emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Detuvo sesión Full Access", workspace=ws)
     return APIResponse(data={"session_id": session_id, "status": "Stopped"})
 
 
@@ -220,9 +320,19 @@ def stop_mission(
 def rollback_session(
     session_id: str,
     req: dict[str, Any] | None = None,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[dict[str, Any]]:
     """Revierte la sesión a un checkpoint de estado seguro."""
+    is_fa, ws = _session_is_full_access(service, session_id)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=is_fa,
+    )
     data = req or {}
     checkpoint_id = data.get("checkpoint_id")
     culprit_tool = data.get("culprit_tool")
@@ -234,6 +344,8 @@ def rollback_session(
             culprit_tool=culprit_tool,
             reason=reason,
         )
+        if remote_ctx is not None and is_fa:
+            emit_remote_full_access_activity(service, remote_ctx, session_id=session_id, action="Revirtió sesión Full Access", workspace=ws)
         return APIResponse(data=res)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e).strip("'")) from e
@@ -245,21 +357,49 @@ def rollback_session(
 @router.post("", response_model=APIResponse[SessionSummaryResponse], status_code=status.HTTP_201_CREATED)
 def create_session(
     req: CreateSessionRequest,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[SessionSummaryResponse]:
     """Crea una nueva sesión de supervisión para un agente autónomo."""
+    remote = is_remote_caller(request, tenant)
+    requested_ws = req.workspace_root or req.workspace
+    resolved_ws = resolve_workspace_for_request(
+        requested_ws,
+        is_remote=remote,
+        required_for_remote=True,
+        require_known_always=bool(req.workspace and not req.workspace_root),
+    )
+    is_fa = (req.execution_mode or "").lower() == "full_access"
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=is_fa,
+        double_confirmed=bool(req.full_access_confirmed) if is_fa else True,
+    )
+
     ensure_full_access_available(req.execution_mode, service)
     metadata = dict(req.metadata or {})
-    metadata["created_by"] = "api_client"
-    # Un llamante HTTP untrusted no puede auto-aprobarse full_access autónomo sin verificar credencial de operador
-    operator_token = metadata.get("operator_token") or metadata.get("operator_approval_token")
-    expected_secret = os.environ.get("PRAXEON_OPERATOR_KEY") or os.environ.get("PRAXEON_API_KEY")
-    token_ok = bool(
-        operator_token and expected_secret and constant_time_equals(str(operator_token), str(expected_secret))
-    )
-    metadata["full_access_authorized_by_operator"] = bool(
-        token_ok or is_full_access_authorized(req.execution_mode, req.full_access_confirmed)
-    )
+    metadata["created_by"] = f"remote:{remote_ctx.device_id}" if remote_ctx else "api_client"
+    if remote_ctx is not None:
+        metadata["remote_device_id"] = remote_ctx.device_id
+        metadata["remote_device_name"] = remote_ctx.device_name
+        metadata["remote_scope"] = remote_ctx.scope.value
+        metadata["remote_transport"] = remote_ctx.transport
+        # Un cliente remoto nunca valida contra PRAXEON_OPERATOR_KEY ni PRAXEON_API_KEY locales (D10)
+        metadata["full_access_authorized_by_operator"] = bool(is_fa and req.full_access_confirmed)
+    else:
+        # Un llamante HTTP untrusted no puede auto-aprobarse full_access autónomo sin verificar credencial de operador
+        operator_token = metadata.get("operator_token") or metadata.get("operator_approval_token")
+        expected_secret = os.environ.get("PRAXEON_OPERATOR_KEY") or os.environ.get("PRAXEON_API_KEY")
+        token_ok = bool(
+            operator_token and expected_secret and constant_time_equals(str(operator_token), str(expected_secret))
+        )
+        metadata["full_access_authorized_by_operator"] = bool(
+            token_ok or is_full_access_authorized(req.execution_mode, req.full_access_confirmed)
+        )
     metadata["require_step_confirmation"] = bool(req.require_step_confirmation)
 
     if req.confirmation_required_for_full_access is not None:
@@ -268,9 +408,9 @@ def create_session(
         metadata["allow_unattended_execution"] = req.allow_unattended_execution
     if req.autonomous is not None:
         metadata["autonomous"] = req.autonomous
-    if req.workspace_root is not None:
-        metadata["working_directory"] = req.workspace_root
-        metadata["workspace_root"] = req.workspace_root
+    if resolved_ws is not None:
+        metadata["working_directory"] = resolved_ws
+        metadata["workspace_root"] = resolved_ws
     if req.network_policy is not None:
         metadata["network_policy"] = req.network_policy
     if req.decision_model is not None:
@@ -285,6 +425,14 @@ def create_session(
         execution_mode=req.execution_mode,
         metadata=metadata,
     )
+    if remote_ctx is not None and is_fa:
+        emit_remote_full_access_activity(
+            service,
+            remote_ctx,
+            session_id=str(meta["session_id"]),
+            action="Creó sesión Full Access",
+            workspace=resolved_ws,
+        )
     summary = service.get_session_summary(meta["session_id"])
     if not summary:
         raise HTTPException(status_code=500, detail="Error inicializando el resumen de la sesión.")
@@ -293,10 +441,21 @@ def create_session(
 
 @router.get("", response_model=APIResponse[list[SessionSummaryResponse]])
 def list_sessions(
+    workspace: str | None = None,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[list[SessionSummaryResponse]]:
-    """Devuelve la lista de todas las sesiones registradas con sus contadores de decisión."""
+    """Devuelve la lista de sesiones registradas (opcionalmente filtradas por un workspace conocido sin mutar el escritorio)."""
+    canonical_ws = resolve_workspace_for_request(
+        workspace,
+        is_remote=is_remote_caller(request, tenant),
+        required_for_remote=False,
+        require_known_always=bool(workspace),
+    )
     summaries = service.list_sessions()
+    if canonical_ws:
+        summaries = [s for s in summaries if workspace_matches(s.get("workspace_root"), canonical_ws)]
     return APIResponse(data=[SessionSummaryResponse(**s) for s in summaries])
 
 
@@ -317,11 +476,29 @@ def get_session_snapshot(
 def propose_action(
     session_id: str,
     proposal: ProposeActionRequest,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[DecisionResponse]:
     """Propone una acción para su evaluación formal a través del pipeline de supervisión."""
+    is_fa, ws = _session_is_full_access(service, session_id)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=is_fa,
+    )
     try:
         decision_resp = service.propose_action(session_id, proposal)
+        if remote_ctx is not None and is_fa:
+            emit_remote_full_access_activity(
+                service,
+                remote_ctx,
+                session_id=session_id,
+                action="Propuso acción en sesión Full Access",
+                workspace=ws,
+            )
         return APIResponse(data=decision_resp)
     except Exception as e:
         raise HTTPException(
@@ -340,9 +517,9 @@ def list_session_decisions(
     return APIResponse(data=decisions)
 
 
-@router.delete("/{session_id}", response_model=APIResponse[dict[str, Any]])
-@router.delete("/{session_id}/", response_model=APIResponse[dict[str, Any]])
-@router.post("/{session_id}/delete", response_model=APIResponse[dict[str, Any]])
+@router.delete("/{session_id}", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
+@router.delete("/{session_id}/", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
+@router.post("/{session_id}/delete", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
 def delete_session(
     session_id: str,
     service: RuntimeApplicationService = Depends(get_runtime_service),
@@ -357,9 +534,9 @@ def delete_session(
     return APIResponse(data={"session_id": session_id, "deleted": True})
 
 
-@router.delete("", response_model=APIResponse[dict[str, Any]])
-@router.delete("/", response_model=APIResponse[dict[str, Any]])
-@router.post("/clear", response_model=APIResponse[dict[str, Any]])
+@router.delete("", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
+@router.delete("/", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
+@router.post("/clear", response_model=APIResponse[dict[str, Any]], dependencies=[Depends(require_local_only)])
 def clear_old_sessions(
     only_completed: bool = True,
     exclude_session_id: str | None = None,

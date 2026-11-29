@@ -4,7 +4,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from praxeon.runtime.executor import PolicyViolation
+from praxeon.server.auth_deps import get_current_tenant
 from praxeon.server.dependencies import RuntimeApplicationService, get_runtime_service
+from praxeon.server.remote_policy import (
+    emit_remote_full_access_activity,
+    enforce_remote_session_permission,
+    is_remote_caller,
+)
 from praxeon.server.schemas.common import APIResponse
 from praxeon.server.schemas.decision import (
     ConfirmDecisionRequest,
@@ -14,6 +20,7 @@ from praxeon.server.schemas.decision import (
     ExecuteDecisionResponse,
     RejectDecisionRequest,
 )
+from praxeon.server.services.auth_service import TenantContext
 
 router = APIRouter(prefix="/v1/decisions", tags=["Decisions"])
 
@@ -63,30 +70,68 @@ def get_decision_detail(
     return APIResponse(data=detail)
 
 
+def _decision_context(service: RuntimeApplicationService, decision_id: str) -> tuple[bool, str, str | None]:
+    """Retorna `(es_full_access, session_id, workspace_root)` de una decisión, si existe."""
+    detail = service.get_decision_detail(decision_id)
+    if detail is None:
+        return False, "", None
+    tab = detail.decision_tab or {}
+    mode = str(tab.get("execution_mode") or "").lower()
+    ws = tab.get("working_directory")
+    return mode == "full_access", str(detail.session_id), (str(ws) if ws else None)
+
+
 @router.post("/{decision_id}/confirm", response_model=APIResponse[ConfirmDecisionResponse])
 def confirm_decision(
     decision_id: str,
     req: ConfirmDecisionRequest,
     request: Request = None,  # type: ignore[assignment]  # FastAPI lo inyecta por su clase: `Request | None` no es válido
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[ConfirmDecisionResponse]:
     """Aprueba o deniega una decisión humana en estado REVIEW."""
+    is_fa, dec_sid, dec_ws = _decision_context(service, decision_id)
+    remote = is_remote_caller(request, tenant)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=bool(is_fa and req.approved),
+        explicit_operator_token=req.operator_token,
+    )
     try:
-        op_token = _operator_token(req.operator_token, request)
         prof = None
         if request and hasattr(request, "app") and hasattr(request.app, "state"):
             prof = getattr(request.app.state, "security_profile", None)
 
-        res = service.confirm_decision(
-            decision_id=decision_id,
-            approved=req.approved,
-            reason=req.reason,
-            actor=req.actor or "human_operator",
-            operator_id=req.operator_id or "operator_admin",
-            role=OPERATOR_ROLE,
-            operator_token=op_token,
-            security_profile=prof,
-        )
+        if remote and remote_ctx is not None:
+            res = service.confirm_decision(
+                decision_id=decision_id,
+                approved=req.approved,
+                reason=req.reason,
+                actor=f"remote:{remote_ctx.device_name}",
+                operator_id=f"device:{remote_ctx.device_id}",
+                role=OPERATOR_ROLE,
+                operator_token=None,
+                caller_is_verified_operator=True,
+                security_profile=prof,
+            )
+            if is_fa and dec_sid:
+                verb = "Aprobó decisión Full Access" if req.approved else "Rechazó decisión Full Access"
+                emit_remote_full_access_activity(service, remote_ctx, session_id=dec_sid, action=verb, workspace=dec_ws)
+        else:
+            op_token = _operator_token(req.operator_token, request)
+            res = service.confirm_decision(
+                decision_id=decision_id,
+                approved=req.approved,
+                reason=req.reason,
+                actor=req.actor or "human_operator",
+                operator_id=req.operator_id or "operator_admin",
+                role=OPERATOR_ROLE,
+                operator_token=op_token,
+                security_profile=prof,
+            )
         return APIResponse(data=res)
     except KeyError:
         raise HTTPException(
@@ -116,23 +161,49 @@ def reject_decision(
     req: RejectDecisionRequest,
     request: Request = None,  # type: ignore[assignment]  # FastAPI lo inyecta por su clase: `Request | None` no es válido
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[ConfirmDecisionResponse]:
     """Rechaza explícitamente una decisión en estado REVIEW con justificación obligatoria del operador."""
+    is_fa, dec_sid, dec_ws = _decision_context(service, decision_id)
+    remote = is_remote_caller(request, tenant)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=False,
+    )
     try:
-        op_token = _operator_token(req.operator_token, request)
         prof = None
         if request and hasattr(request, "app") and hasattr(request.app, "state"):
             prof = getattr(request.app.state, "security_profile", None)
 
-        res = service.reject_decision(
-            decision_id=decision_id,
-            reason=req.reason,
-            actor=req.actor or "human_operator",
-            operator_id=req.operator_id or "operator_admin",
-            role=OPERATOR_ROLE,
-            operator_token=op_token,
-            security_profile=prof,
-        )
+        if remote and remote_ctx is not None:
+            res = service.reject_decision(
+                decision_id=decision_id,
+                reason=req.reason,
+                actor=f"remote:{remote_ctx.device_name}",
+                operator_id=f"device:{remote_ctx.device_id}",
+                role=OPERATOR_ROLE,
+                operator_token=None,
+                caller_is_verified_operator=True,
+                security_profile=prof,
+            )
+            if is_fa and dec_sid:
+                emit_remote_full_access_activity(
+                    service, remote_ctx, session_id=dec_sid, action="Rechazó decisión Full Access", workspace=dec_ws
+                )
+        else:
+            op_token = _operator_token(req.operator_token, request)
+            res = service.reject_decision(
+                decision_id=decision_id,
+                reason=req.reason,
+                actor=req.actor or "human_operator",
+                operator_id=req.operator_id or "operator_admin",
+                role=OPERATOR_ROLE,
+                operator_token=op_token,
+                security_profile=prof,
+            )
         return APIResponse(data=res)
     except KeyError:
         raise HTTPException(
@@ -160,11 +231,21 @@ def reject_decision(
 def execute_decision(
     decision_id: str,
     req: ExecuteDecisionRequest | None = None,
+    request: Request = None,  # type: ignore[assignment]
     service: RuntimeApplicationService = Depends(get_runtime_service),
+    tenant: TenantContext = Depends(get_current_tenant),
 ) -> APIResponse[ExecuteDecisionResponse]:
     """Solicita la ejecución física de la acción autorizada dentro del sandbox."""
+    is_fa, dec_sid, dec_ws = _decision_context(service, decision_id)
+    remote_ctx = enforce_remote_session_permission(
+        request,
+        tenant,
+        service.get_remote_device_service(),
+        is_full_access=is_fa,
+        require_operator_token=is_fa,
+    )
     cap_token = req.capability_token if req else None
-    operator_id = req.operator_id if req else None
+    operator_id = f"device:{remote_ctx.device_id}" if remote_ctx else (req.operator_id if req else None)
     try:
         exec_res = service.execute_decision(
             decision_id,
@@ -172,6 +253,10 @@ def execute_decision(
             operator_id=operator_id,
             role=OPERATOR_ROLE,
         )
+        if remote_ctx is not None and is_fa and dec_sid:
+            emit_remote_full_access_activity(
+                service, remote_ctx, session_id=dec_sid, action="Ejecutó acción Full Access", workspace=dec_ws
+            )
         return APIResponse(data=exec_res)
     except KeyError:
         raise HTTPException(

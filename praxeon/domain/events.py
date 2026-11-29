@@ -69,6 +69,8 @@ class EventType(str, Enum):
     REASONING_ESCALATED = "reasoning.escalated"
     # S1G-04: telemetría de nivel, tokens de razonamiento y coste real de un paso del LLM
     REASONING_RECORDED = "reasoning.recorded"
+    # RM-002 / D10: un dispositivo remoto con alcance `total` inicia, escribe o confirma en una sesión Full Access
+    REMOTE_FULL_ACCESS_ACTIVITY = "remote.full_access_activity"
 
 
 class RuntimeEvent(BaseModel):

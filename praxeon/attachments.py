@@ -98,14 +98,19 @@ def _image_name(name: str | None, mime: str) -> str:
     return safe_name(f"{stem}{'.jpg' if mime == 'image/jpeg' else '.png'}")
 
 
-def save_attachment(session_id: str | None, name: str | None, chunks: Iterable[bytes]) -> dict[str, Any]:
+def save_attachment(
+    session_id: str | None,
+    name: str | None,
+    chunks: Iterable[bytes],
+    root: Path | None = None,
+) -> dict[str, Any]:
     """Guarda un adjunto del chat en ``.praxeon/attachments/<sesión>/``. Devuelve ruta, nombre final, tamaño y tipo.
 
     Una IMAGEN (decide la firma de bytes, no la extensión) nunca se guarda tal cual: se recodifica desde sus píxeles, sin EXIF ni GPS y
     a ≤2048 px (``vision.process_image``). El original, con sus metadatos, no llega al workspace. Lanza ``vision.ImageError`` si es una
     imagen inválida o falta Pillow; un archivo con extensión de imagen cuyo contenido no lo es también se rechaza.
     """
-    root = workspace_files.workspace_root()
+    resolved_root = root.resolve() if root is not None else workspace_files.workspace_root()
     rel_dir = f"{ATTACH_DIR}/{safe_session(session_id)}"
     parts = list(chunks)
     head = b"".join(parts[:3])[:4096]
@@ -121,8 +126,14 @@ def save_attachment(session_id: str | None, name: str | None, chunks: Iterable[b
         }
     elif vision.has_image_extension(name or "") and not vision.looks_like_svg(head):
         raise vision.ImageError("El archivo no es una imagen PNG, JPEG, WebP o GIF válida.")
-    final = _unique(rel_dir, final_name, root)
-    saved = workspace_files.save_upload(f"{rel_dir}/{final}", parts, overwrite=False, max_bytes=limits()["max_file_bytes"])
+    final = _unique(rel_dir, final_name, resolved_root)
+    saved = workspace_files.save_upload(
+        f"{rel_dir}/{final}",
+        parts,
+        overwrite=False,
+        max_bytes=limits()["max_file_bytes"],
+        root=resolved_root,
+    )
     out: dict[str, Any] = {"rel_path": saved["rel_path"], "name": final, "size": saved["size"], "mime": _kind(final)}
     if image:
         out["kind"] = "image"
@@ -146,17 +157,17 @@ def save_generated_image(session_id: str | None, name: str | None, data: bytes, 
     return {"rel_path": saved["rel_path"], "name": final, "size": saved["size"], "mime": processed.mime, "width": processed.width, "height": processed.height}
 
 
-def _resolve(rel_path: str) -> tuple[Path, Path]:
+def _resolve(rel_path: str, root: Path | None = None) -> tuple[Path, Path]:
     """Archivo normal DENTRO de la carpeta de adjuntos del workspace (y su raíz), o ``WorkspacePathError``."""
-    root = workspace_files.workspace_root()
+    resolved_root = root.resolve() if root is not None else workspace_files.workspace_root()
     rel = (rel_path or "").replace("\\", "/").strip()
     if not rel or rel.startswith("/") or ".." in rel.split("/") or ":" in rel.split("/")[0]:
         raise workspace_files.WorkspacePathError("Adjunto no válido: ruta no permitida.")
     prefix = ATTACH_DIR + "/"
     if not rel.startswith(prefix):
         raise workspace_files.WorkspacePathError("Adjunto no válido: no está en la carpeta de adjuntos.")
-    target = root / rel
-    attach_root = (root / ATTACH_DIR).resolve()
+    target = resolved_root / rel
+    attach_root = (resolved_root / ATTACH_DIR).resolve()
     if os.path.islink(target) or not target.is_file():
         raise workspace_files.WorkspacePathError("Adjunto no válido: no existe o no es un archivo normal.")
     try:
@@ -165,20 +176,20 @@ def _resolve(rel_path: str) -> tuple[Path, Path]:
         raise workspace_files.WorkspacePathError("Adjunto no válido: sale de la carpeta de adjuntos.") from exc
     if target.stat().st_size > limits()["max_file_bytes"]:
         raise workspace_files.WorkspaceTooLarge("Adjunto no válido: supera el límite de tamaño.")
-    return target, root
+    return target, resolved_root
 
 
 _SNIFF_MIME = {"png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 
 
-def describe(rel_path: str, max_inline: int = INLINE_MAX_BYTES) -> dict[str, Any]:
+def describe(rel_path: str, max_inline: int = INLINE_MAX_BYTES, root: Path | None = None) -> dict[str, Any]:
     """Vuelve a validar un adjunto desde el disco. Solo vale un archivo normal DENTRO de la carpeta de adjuntos del workspace.
 
     Lanza ``WorkspacePathError`` si la ruta sale de ahí, es un enlace simbólico, no existe o supera el límite.
     """
-    target, root = _resolve(rel_path)
+    target, resolved_root = _resolve(rel_path, root=root)
     size = target.stat().st_size
-    info: dict[str, Any] = {"rel_path": target.resolve().relative_to(root.resolve()).as_posix(), "name": target.name, "size": size, "mime": _kind(target.name), "inline": None, "kind": "file"}
+    info: dict[str, Any] = {"rel_path": target.resolve().relative_to(resolved_root.resolve()).as_posix(), "name": target.name, "size": size, "mime": _kind(target.name), "inline": None, "kind": "file"}
     with open(target, "rb") as fh:
         fmt = vision.sniff(fh.read(16))
     if fmt:                                                    # una imagen no va en línea: se envía como imagen (si el modelo la admite)
@@ -213,27 +224,27 @@ def reference(info: dict[str, Any]) -> str:
     return f"[adjunto: {info['rel_path']}, {info['mime']}, {_human(info['size'])}]"
 
 
-def image_paths(refs: Iterable[str]) -> list[str]:
+def image_paths(refs: Iterable[str], root: Path | None = None) -> list[str]:
     """Rutas (ya validadas) de los adjuntos que son imágenes."""
-    return [i["rel_path"] for i in (describe(r) for r in refs) if i["kind"] == "image"]
+    return [i["rel_path"] for i in (describe(r, root=root) for r in refs) if i["kind"] == "image"]
 
 
-def load_images(refs: Iterable[str]) -> list[dict[str, Any]]:
+def load_images(refs: Iterable[str], root: Path | None = None) -> list[dict[str, Any]]:
     """Imágenes listas para el modelo: se LEEN de nuevo y se limpian otra vez (EXIF, tamaño), sea cual sea la forma en que llegaron.
 
     Así una imagen que alguien dejó en la carpeta de adjuntos por otra vía (la subida genérica) tampoco sale con sus metadatos.
     """
     out: list[dict[str, Any]] = []
     for ref in refs:
-        target, _ = _resolve(ref)
+        target, _ = _resolve(ref, root=root)
         processed = vision.process_image(target.read_bytes())
         out.append(vision.encode_image(processed.data, processed.mime, processed.width, processed.height))
     return out
 
 
-def build_prompt_block(refs: Iterable[str]) -> str:
+def build_prompt_block(refs: Iterable[str], root: Path | None = None) -> str:
     """Bloque que se añade al objetivo de la misión (solo en el prompt, el objetivo registrado no cambia)."""
-    items = [describe(r) for r in refs]
+    items = [describe(r, root=root) for r in refs]
     if not items:
         return ""
     lines = [
