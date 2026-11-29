@@ -882,6 +882,9 @@ class ClaudeCLILLM(BaseAgentLLM):
         self._live_sessions: set[_CliSession] = set()
         self._live_lock = threading.Lock()
         self._lock = threading.RLock()
+        self._tainted = False
+        self._warm_session: _CliSession | None = None
+        self._warm_next_turn = False
         if not self._executable:
             raise ValueError(self._MISSING)
         atexit.register(self.end_session)
@@ -929,16 +932,89 @@ class ClaudeCLILLM(BaseAgentLLM):
 
     def abort(self) -> None:
         """Corta de inmediato todos los procesos CLI vivos sin bloquearse en el turno en curso."""
+        self._tainted = True
         with self._live_lock:
             live = list(self._live_sessions)
         for session in live:
             session.kill_tree()
 
+    def is_tainted(self) -> bool:
+        """True si el proceso CLI fue abortado o sufrió un fallo que impide reciclarlo en el pool."""
+        if self._tainted:
+            return True
+        with self._live_lock:
+            return any(s.aborted for s in self._live_sessions)
+
+    def has_alive_session(self) -> bool:
+        """True si conserva al menos un subproceso CLI vivo y sin abortar."""
+        with self._lock:
+            candidates: list[_CliSession] = list(self._sessions.values())
+            if self._warm_session is not None:
+                candidates.append(self._warm_session)
+            return any(s.alive() and not s.aborted for s in candidates)
+
+    def active_pid(self) -> int | None:
+        """PID del subproceso CLI vivo activo, o None si no hay ninguno."""
+        with self._lock:
+            if self._warm_session is not None and self._warm_session.alive() and not self._warm_session.aborted:
+                return int(self._warm_session.proc.pid)
+            for s in reversed(list(self._sessions.values())):
+                if s.alive() and not s.aborted:
+                    return int(s.proc.pid)
+        return None
+
+    def prepare_warm_mission(self) -> bool:
+        """Prepara el subproceso CLI caliente para una nueva misión del mismo hilo `chat_id` (RQ-010).
+
+        Conserva el mismo proceso hijo (y sus acumulados `cost_total`/`usage_totals`) pero reinicia el
+        seguimiento por misión (`n_turns`, `users`) para que el paso 1 envíe solo el nuevo prompt delta
+        sin reenviar `<instrucciones_del_sistema>` ni `chat_history`. Devuelve False si ya no está vivo.
+        """
+        with self._lock:
+            if self.is_tainted():
+                return False
+            chosen: _CliSession | None = None
+            if self._warm_session is not None and self._warm_session.alive() and not self._warm_session.aborted:
+                chosen = self._warm_session
+            else:
+                for s in reversed(list(self._sessions.values())):
+                    if s.alive() and not s.aborted:
+                        chosen = s
+                        break
+            if chosen is None:
+                return False
+            # Cerrar cualquier otra sesión secundaria que no sea la elegida
+            for k in list(self._sessions):
+                s = self._sessions.pop(k)
+                if s is not chosen:
+                    with self._live_lock:
+                        self._live_sessions.discard(s)
+                    s.close()
+            chosen.n_turns = 0
+            chosen.users = []
+            self._warm_session = chosen
+            self._warm_next_turn = True
+            return True
+
     def end_session(self) -> None:
         """Cierra todos los procesos abiertos (al terminar el nodo o la misión)."""
         with self._lock:
+            self._warm_next_turn = False
+            warm = self._warm_session
+            self._warm_session = None
             for key in list(self._sessions):
-                self._drop(key)
+                s = self._sessions.pop(key, None)
+                if s is not None:
+                    if s is warm:
+                        warm = None
+                    with self._live_lock:
+                        self._live_sessions.discard(s)
+                    s.close()
+            if warm is not None:
+                with self._live_lock:
+                    self._live_sessions.discard(warm)
+                warm.close()
+        atexit.unregister(self.end_session)
 
     def generate(self, messages: list[dict[str, Any]], system_prompt: str | None = None) -> str:
         if any(vision.valid_images(m.get("images")) for m in messages):
@@ -969,7 +1045,22 @@ class ClaudeCLILLM(BaseAgentLLM):
             key = (system, root_turn, self._reasoning_level)
             session = self._sessions.get(key)
             outgoing: str | None = None
-            if session is not None:
+
+            # Entrega incremental en el paso 1 de una nueva misión reutilizando un proceso caliente del pool
+            if self._warm_next_turn:
+                warm = self._warm_session
+                self._warm_next_turn = False
+                self._warm_session = None
+                if warm is not None and warm.alive() and not warm.aborted:
+                    session = warm
+                    self._sessions[key] = session
+                    outgoing = turns[0][1] if len(turns) == 1 and turns[0][0] == "user" else self._transcript(turns)
+                elif warm is not None:
+                    with self._live_lock:
+                        self._live_sessions.discard(warm)
+                    warm.close()
+
+            if session is not None and outgoing is None:
                 outgoing = self._continuation(session, turns) if session.alive() else None
                 if outgoing is None:
                     self._drop(key)
@@ -987,11 +1078,13 @@ class ClaudeCLILLM(BaseAgentLLM):
             try:
                 data = session.ask(outgoing or "", self._timeout)
             except Exception:
+                self._tainted = True
                 self._drop(key)   # el estado del proceso es incierto: el siguiente turno empieza de cero
                 raise
             try:
                 text = self._read_result(data, session)
             except Exception:
+                self._tainted = True
                 self._drop(key)
                 raise
             session.n_turns = len(turns)

@@ -213,6 +213,7 @@ def run_mission(
             workflow_id=req.workflow_id,
             goal=req.goal,
             session_id=req.session_id,
+            chat_id=req.chat_id,
             agent_name=req.agent_name or "CodingAgent",
             execution_mode=req.execution_mode,
             workspace_root=resolved_ws,

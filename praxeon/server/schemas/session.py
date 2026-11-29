@@ -29,6 +29,7 @@ class SessionSummaryResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: str
+    chat_id: str | None = None
     goal: str
     status: str = "Active"  # "Active", "Completed", "Paused"
     agent_name: str = "CodingAgent"
@@ -54,6 +55,7 @@ class SessionSnapshotResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: str
+    chat_id: str | None = None
     goal: str
     status: str
     agent_name: str
@@ -68,6 +70,7 @@ class RunMissionRequest(BaseModel):
     goal: str = Field(..., description="Prompt u objetivo inicial de la misión")
     workflow_id: str | None = Field(None, description="Workflow ACTIVO que gobierna la tarea (los agentes del grafo ejecutan sus nodos)")
     session_id: str | None = Field(None, description="Identificador de sesión opcional")
+    chat_id: str | None = Field(None, max_length=128, description="Identificador estable del hilo conversacional para reutilizar un proceso CLI caliente compatible entre misiones")
     agent_name: str | None = Field("CodingAgent", description="Nombre del agente autónomo")
     execution_mode: str | None = Field(None, description="Modo de ejecución física ('auto' o vacío: aislado si el sistema lo permite; 'container', 'local_restricted', 'full_access')")
     workspace_root: str | None = Field(None, description="Ruta raíz del workspace para la misión")

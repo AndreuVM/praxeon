@@ -156,6 +156,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         self.persistence_store = c.persistence_store
         self.workflow_editor_service = c.workflow_editor_service
         self.adaptive_runtime = c.adaptive_runtime
+        self.cli_pool = c.cli_pool
 
         # Servicios de dominio
         self.auth_service = c.auth_service
@@ -517,6 +518,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
 
         return {
             "session_id": session_id,
+            "chat_id": meta.get("chat_id"),
             "goal": sess.get("goal", ""),
             "status": sess.get("status", "Active"),
             "agent_name": sess.get("agent_name", "CodingAgent"),
@@ -548,6 +550,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
 
         return {
             "session_id": session_id,
+            "chat_id": summary.get("chat_id"),
             "goal": summary.get("goal", ""),
             "status": summary.get("status", "Active"),
             "agent_name": summary.get("agent_name", "CodingAgent"),
@@ -600,6 +603,9 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         self.event_bus.delete_session(session_id)
         if hasattr(self.context_manager, "clear_session"):
             self.context_manager.clear_session(session_id)
+        fc = getattr(self.executor, "file_coordinator", None)
+        if fc is not None and hasattr(fc, "forget_session"):
+            fc.forget_session(session_id)
 
         return existed_in_meta or existed_in_state
 

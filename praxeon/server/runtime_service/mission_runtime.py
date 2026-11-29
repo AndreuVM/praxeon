@@ -146,6 +146,7 @@ class MissionRuntimeMixin(RuntimeHost):
         self,
         goal: str,
         session_id: str | None = None,
+        chat_id: str | None = None,
         agent_name: str = "CodingAgent",
         execution_mode: str | None = None,
         workspace_root: str | None = None,
@@ -236,10 +237,12 @@ class MissionRuntimeMixin(RuntimeHost):
 
         from praxeon.agent_llm import normalize_reasoning_level
         normalized_reasoning = normalize_reasoning_level(reasoning_level)
+        clean_chat_id = (chat_id or "").strip() or None
 
         sess_metadata = {
             "llm_provider": llm_provider,
             "llm_model": llm_model or "default",
+            **({"chat_id": clean_chat_id} if clean_chat_id else {}),
             **({"reasoning_level": normalized_reasoning} if normalized_reasoning else {}),
             **({"reasoning_escalation": bool(reasoning_escalation)} if reasoning_escalation is not None else {}),
             **({"facts_frame": bool(facts_frame)} if facts_frame is not None else {}),
@@ -273,6 +276,7 @@ class MissionRuntimeMixin(RuntimeHost):
 
         mission_state = {
             "session_id": sid,
+            "chat_id": clean_chat_id,
             "goal": goal,
             "agent_name": agent_name,
             "execution_mode": execution_mode,
@@ -499,6 +503,7 @@ class MissionRuntimeMixin(RuntimeHost):
         trace: dict[str, Any] | None = None,
         start_parent_id: str | None = None,
         finish_check: Callable[[str], str | None] | None = None,
+        reused_cli_session: bool = False,
     ) -> dict[str, Any]:
         """Bucle ReAct supervisado de un agente (Thought/Action -> política -> ejecución -> observación).
 
@@ -532,6 +537,7 @@ class MissionRuntimeMixin(RuntimeHost):
             trace=trace,
             finish_check=finish_check,
             llm_fail_policy=(mission.get("llm_failure_policy") or "synthetic_fallback").lower().strip(),
+            reused_cli_session=reused_cli_session,
         )
         return AgentLoop(ctx).run()
 
@@ -643,6 +649,18 @@ class MissionRuntimeMixin(RuntimeHost):
             logger.error("Error ejecutando la misión con workflow %s: %s", workflow.workflow_id, err, exc_info=True)
             self._report_workflow_failure(sid, f"Error ejecutando el workflow: {err}")
             return False
+        finally:
+            seen_ids: set[int] = set()
+            for own in own_llms.values():
+                if own is None or own is base_llm or id(own) in seen_ids:
+                    continue
+                seen_ids.add(id(own))
+                end_own = getattr(own, "end_session", None)
+                if callable(end_own):
+                    try:
+                        end_own()
+                    except Exception:  # noqa: BLE001 - cierre best-effort de procesos CLI propios de nodos
+                        logger.debug("Error cerrando LLM propio de nodo de workflow", exc_info=True)
         if ok:
             answer = driver.final_answer()
             with self._lock:
@@ -660,9 +678,20 @@ class MissionRuntimeMixin(RuntimeHost):
             payload={"intervention": "WORKFLOW_FAILED", "message": message, "fatal": True},
         )
 
+    def _forget_session_files(self, sid: str) -> None:
+        """Limpia las huellas de lectura de la sesión en FileCoordinator al terminar (higiene RQ-010)."""
+        executor = getattr(self, "executor", None)
+        fc = getattr(executor, "file_coordinator", None)
+        if fc is not None and hasattr(fc, "forget_session"):
+            try:
+                fc.forget_session(sid)
+            except Exception:  # noqa: BLE001 - limpieza best-effort
+                logger.debug("Error limpiando FileCoordinator para sesión %s", sid, exc_info=True)
+
     def _run_mission_worker_impl(self, mission: dict[str, Any]) -> None:
         """Implementación del worker asíncrono de misiones interactivas."""
         from praxeon.agent_llm import BaseAgentLLM, SimulatedAgentLLM, create_agent_llm
+        from praxeon.runtime.cli_pool import CliPoolLease, build_cli_pool_key, is_poolable_cli_provider
 
         sid = mission["session_id"]
         goal = mission["goal"]
@@ -689,31 +718,79 @@ class MissionRuntimeMixin(RuntimeHost):
         # 1. Intentar inicializar cliente LLM real si se solicitó un proveedor online/local
         agent_llm: BaseAgentLLM | None = None
         use_real_llm = False
+        cli_lease: CliPoolLease | None = None
+        reused_cli = False
+        precomputed_system_prompt: str | None = None
+        pool = getattr(self, "cli_pool", None)
 
         if provider_name not in SIMULATOR_PROVIDERS:
             try:
                 llm_timeout = float(os.getenv("PRAXEON_LLM_TIMEOUT", "180.0"))
-                agent_llm = create_agent_llm(
-                    provider=provider_name,
-                    model=model_name,
-                    api_key=api_key,
-                    base_url=base_url,
-                    timeout=llm_timeout,
-                    agy_tools=mission.get("agy_tools") or None,
-                    workspace_root=mission.get("workspace_root"),
-                    reasoning_level=mission.get("reasoning_level"),
-                )
-                if isinstance(agent_llm, SimulatedAgentLLM):
-                    # El proveedor pedido no está disponible (p. ej. sin credenciales) y la fábrica devolvió el simulador:
-                    # es un fallo de inicialización, que con fail_closed debe detener la misión en vez de simular
-                    raise RuntimeError(f"proveedor '{provider_name}' no disponible (sin credenciales válidas o sin servidor)")
+
+                def _make_llm() -> BaseAgentLLM:
+                    created = create_agent_llm(
+                        provider=provider_name,
+                        model=model_name,
+                        api_key=api_key,
+                        base_url=base_url,
+                        timeout=llm_timeout,
+                        agy_tools=mission.get("agy_tools") or None,
+                        workspace_root=mission.get("workspace_root"),
+                        reasoning_level=mission.get("reasoning_level"),
+                    )
+                    if isinstance(created, SimulatedAgentLLM):
+                        # El proveedor pedido no está disponible (p. ej. sin credenciales) y la fábrica devolvió el simulador:
+                        # es un fallo de inicialización, que con fail_closed debe detener la misión en vez de simular
+                        raise RuntimeError(
+                            f"proveedor '{provider_name}' no disponible (sin credenciales válidas o sin servidor)"
+                        )
+                    return created
+
+                if (
+                    pool is not None
+                    and not mission.get("workflow_id")
+                    and mission.get("chat_id")
+                    and is_poolable_cli_provider(provider_name)
+                ):
+                    precomputed_system_prompt = build_loop_system_prompt(
+                        self, mission, prompt_goal(mission), None, "", None
+                    )
+                    pool_key = build_cli_pool_key(
+                        provider=provider_name,
+                        model=model_name,
+                        base_reasoning_level=mission.get("reasoning_level"),
+                        workspace_root=mission.get("workspace_root"),
+                        agy_tools=mission.get("agy_tools"),
+                        system_prompt=precomputed_system_prompt,
+                        workflow_id=None,
+                    )
+                    cli_lease = pool.acquire(
+                        chat_id=mission.get("chat_id"),
+                        key=pool_key,
+                        factory=_make_llm,
+                    )
+                    agent_llm = cli_lease.llm
+                    if cli_lease.reused:
+                        prep = getattr(agent_llm, "prepare_warm_mission", None)
+                        reused_cli = bool(prep()) if callable(prep) else False
+                else:
+                    agent_llm = _make_llm()
+
                 use_real_llm = True
                 with self._lock:
                     self._active_llms()[sid] = agent_llm
-                logger.info("Misión inicializada con LLM real: %s (%s)", agent_llm.provider_name, agent_llm.model_name)
+                logger.info(
+                    "Misión inicializada con LLM real: %s (%s)%s",
+                    agent_llm.provider_name,
+                    agent_llm.model_name,
+                    " [CLI caliente del pool]" if reused_cli else "",
+                )
                 if mission.get("agy_tools"):
                     self._announce_agy_tools(sid, mission["agy_tools"], mission.get("agy_tools_audit"))
             except Exception as err:  # noqa: BLE001 - frontera con el proveedor LLM: la política de fallo decide si la misión se detiene o usa el planificador sintético
+                if cli_lease is not None and pool is not None:
+                    pool.release(cli_lease, keep=False, reason="aborted")
+                    cli_lease = None
                 llm_fail_policy = (mission.get("llm_failure_policy") or "synthetic_fallback").lower().strip()
                 if llm_fail_policy == "fail_closed":
                     logger.error(
@@ -732,6 +809,7 @@ class MissionRuntimeMixin(RuntimeHost):
                         },
                     )
                     mission["stopped"] = True
+                    self._forget_session_files(sid)
                     return
 
                 logger.warning(
@@ -761,11 +839,16 @@ class MissionRuntimeMixin(RuntimeHost):
             finally:
                 with self._lock:
                     self._active_llms().pop(sid, None)
-                end_session = getattr(agent_llm, "end_session", None)
-                if callable(end_session):
-                    end_session()
+                if cli_lease is not None and pool is not None:
+                    pool.release(cli_lease, keep=False, reason="workflow_excluded")
+                else:
+                    end_session = getattr(agent_llm, "end_session", None)
+                    if callable(end_session):
+                        end_session()
             step_records = [{"success": wf_ok}]
         elif use_real_llm and agent_llm is not None:
+            loop_result: dict[str, Any] = {"step_records": [], "steps_used": 0, "last_prompt_tokens": 0}
+            loop_raised = False
             try:
                 loop_result = self._run_llm_loop(
                     mission,
@@ -775,13 +858,28 @@ class MissionRuntimeMixin(RuntimeHost):
                     delay_sec=delay_sec,
                     provider_name=provider_name,
                     session_mode=session_mode,
+                    system_prompt=precomputed_system_prompt,
+                    reused_cli_session=reused_cli,
                 )
+            except Exception:
+                loop_raised = True
+                raise
             finally:
                 with self._lock:
                     self._active_llms().pop(sid, None)
-                end_session = getattr(agent_llm, "end_session", None)
-                if callable(end_session):
-                    end_session()
+                if cli_lease is not None and pool is not None:
+                    discard = bool(mission.get("stopped") or mission.get("technical_failure") or loop_raised)
+                    pool.release(
+                        cli_lease,
+                        keep=not discard,
+                        reason="aborted" if discard else None,
+                        turns_delta=int(loop_result.get("steps_used") or 0),
+                        last_prompt_tokens=int(loop_result.get("last_prompt_tokens") or 0) or None,
+                    )
+                else:
+                    end_session = getattr(agent_llm, "end_session", None)
+                    if callable(end_session):
+                        end_session()
             step_records = loop_result["step_records"]
             step_idx = loop_result["steps_used"]
 
@@ -951,6 +1049,7 @@ class MissionRuntimeMixin(RuntimeHost):
         mission["status"] = resolved_status
         mission["stopped"] = True
         self.web.clear_session(sid)
+        self._forget_session_files(sid)
         if hasattr(self.state_store, "save_mission"):
             try:
                 self.state_store.save_mission(dict(mission))

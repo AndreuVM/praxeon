@@ -36,6 +36,7 @@ from praxeon.reasoning.risk import RiskEngine
 from praxeon.routing.router import AgentRouter
 from praxeon.runtime.adaptive.runtime import AdaptiveAgentRuntime
 from praxeon.runtime.child_env import full_access_enabled
+from praxeon.runtime.cli_pool import CliSessionPool
 from praxeon.runtime.decision_store import SqliteDecisionRepository
 from praxeon.runtime.event_bus import EventBus, EventStore
 from praxeon.runtime.executor import SecureExecutor
@@ -99,6 +100,7 @@ class RuntimeComponents:
     persistence_store: Any
     workflow_editor_service: WorkflowEditorService
     adaptive_runtime: AdaptiveAgentRuntime
+    cli_pool: CliSessionPool
     auth_service: AuthService
     remote_devices: RemoteDeviceService
     remote_security: RemoteSecurityGuard
@@ -165,6 +167,7 @@ def build_components(
     workflow_editor_service: WorkflowEditorService | None = None,
     adaptive_runtime: AdaptiveAgentRuntime | None = None,
     provider: BaseReasoningProvider | None = None,
+    cli_pool: CliSessionPool | None = None,
 ) -> RuntimeComponents:
     """Construye y conecta los colaboradores del servicio. Lo que se pase ya construido se usa tal cual."""
     cfg = config or default_config
@@ -236,6 +239,7 @@ def build_components(
         persistence_store=persistence,
         workflow_editor_service=editor,
         adaptive_runtime=adaptive,
+        cli_pool=cli_pool if cli_pool is not None else CliSessionPool(reaper_interval_seconds=60.0),
         auth_service=AuthService(revocation_db_path=db("auth_revocations.db")),
         remote_devices=RemoteDeviceService(db_path=db("remote_devices.db")),
         remote_security=RemoteSecurityGuard(audit_log_path=db("remote_audit.jsonl")),

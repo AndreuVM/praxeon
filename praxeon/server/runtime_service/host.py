@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from praxeon.reasoning.risk import RiskEngine
     from praxeon.routing.router import AgentRouter
     from praxeon.runtime.adaptive.runtime import AdaptiveAgentRuntime
+    from praxeon.runtime.cli_pool import CliSessionPool
     from praxeon.runtime.decision_store import SqliteDecisionRepository
     from praxeon.runtime.event_bus import EventBus
     from praxeon.runtime.executor import SecureExecutor
@@ -91,6 +92,7 @@ class RuntimeHost:
     persistence_store: Any
     workflow_editor_service: WorkflowEditorService
     adaptive_runtime: AdaptiveAgentRuntime
+    cli_pool: CliSessionPool
 
     auth_service: AuthService
     session_service: SessionService

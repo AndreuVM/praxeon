@@ -93,6 +93,10 @@ def create_app(
         finally:
             if connector is not None:
                 await connector.stop()
+            svc = getattr(fastapi_app.state, "service", None)
+            pool = getattr(svc, "cli_pool", None)
+            if pool is not None:
+                pool.close_all()
 
     app = FastAPI(
         title="PRAXEON Web Server",

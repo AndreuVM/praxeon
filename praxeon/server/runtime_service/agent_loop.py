@@ -272,8 +272,10 @@ class LoopContext:
     trace: dict[str, Any] | None = None
     finish_check: Callable[[str], str | None] | None = None
     llm_fail_policy: str = "synthetic_fallback"
+    reused_cli_session: bool = False                # True si reutiliza un proceso CLI caliente del CliSessionPool (RQ-010)
     images: list[dict[str, Any]] | None = None     # imágenes adjuntas (FE-006), cargadas y limpiadas una vez al primer turno
     images_loaded: bool = False
+    last_prompt_tokens: int = 0
 
     # estado entre turnos
     step_idx: int = 0
@@ -615,7 +617,7 @@ class GenerateStep(Step[LoopContext]):
             system_prompt=ctx.system_prompt,
             steps_history=ctx.step_records,
             environment_info=None,
-            chat_history=None if ctx.is_node else ctx.mission.get("chat_history"),
+            chat_history=None if (ctx.is_node or ctx.reused_cli_session) else ctx.mission.get("chat_history"),
             node_mode=ctx.is_node,
             # compresión por lotes: el prefijo se mantiene estable entre turnos (caché de prompt del proveedor); un
             # proveedor con sesión propia (CLI) guarda la conversación entera y no necesita comprimir
@@ -693,6 +695,8 @@ class GenerateStep(Step[LoopContext]):
         if not isinstance(usage, dict):
             return
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        if prompt_tokens > 0 and hasattr(ctx, "last_prompt_tokens"):
+            ctx.last_prompt_tokens = prompt_tokens
         output_tokens = int(usage.get("output_tokens", 0) or 0)
         cached = int(usage.get("cached_tokens", 0) or 0)
         reasoning = int(usage.get("reasoning_tokens", 0) or 0)
@@ -1336,6 +1340,7 @@ class AgentLoop:
             "last_action_id": ctx.active_parent_id if ctx.active_parent_id != ctx.anchor_id else None,
             "forced_termination": ctx.forced_termination,
             "reasoning_escalations": ctx.reasoning_escalations_total,
+            "last_prompt_tokens": ctx.last_prompt_tokens,
         }
 
     def _node_ran_out_of_steps(self) -> bool:
