@@ -47,13 +47,28 @@ describe('RemoteApp y vistas móviles — smoke tests de renderizado', () => {
 
     const chatHtml = renderToString(
       React.createElement(RemoteChatTab, {
-        session: { sessionId: 'ready', status: 'Ready' },
+        session: { sessionId: 's-real-1', status: 'Completed', goal: 'Revisar tests' },
         selectedWorkspace: ws,
         caps,
         missionConfig: {},
+        events: [
+          { type: 'session.completed', payload: { summary: 'Todo correcto.' } },
+          { type: 'action.proposed', node_id: 'n1', payload: { step: 1, tool: 'read_file', operation: '1. read_file' } },
+        ],
+        messages: [
+          { id: 'u1', role: 'user', text: 'Revisar tests', time: '18:00' },
+          {
+            id: 'a1',
+            role: 'assistant',
+            status: 'completed',
+            thoughts: [{ step: 1, nodeId: 'n1', tool: 'read_file', operation: '1. read_file', verdict: 'ALLOW' }],
+            finalAnswer: 'Todo correcto.',
+          },
+        ],
       }),
     );
-    expect(chatHtml).toContain('Dale una misión al agente');
+    expect(chatHtml).toContain('Revisar tests');
+    expect(chatHtml).toContain('Todo correcto.');
 
     const approvalsHtml = renderToString(
       React.createElement(RemoteApprovalsTab, {

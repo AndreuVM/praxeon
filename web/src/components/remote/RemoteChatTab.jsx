@@ -69,6 +69,8 @@ export default function RemoteChatTab({
   const scrollRef = useRef(null);
   const bottomRef = useRef(null);
   const stickRef = useRef(true);
+  const lastEventCountRef = useRef(0);
+  const prevSessionIdRef = useRef(session.sessionId);
 
   const attach = useAttachments(session.sessionId, {
     workspace: selectedWorkspace?.path || null,
@@ -108,41 +110,63 @@ export default function RemoteChatTab({
     loadWorkflows();
   }, []);
 
-  // Sincronizar los mensajes del asistente con los eventos en vivo igual que en escritorio
+  // Sincronizar los mensajes del asistente con los eventos en vivo igual que en escritorio (Conversation.jsx)
   useEffect(() => {
+    if (session.sessionId !== prevSessionIdRef.current) {
+      prevSessionIdRef.current = session.sessionId;
+      lastEventCountRef.current = 0;
+    }
     if (!events || events.length === 0) return;
-    onMessagesChange?.((prev) => {
-      let lastIdx = -1;
-      for (let i = prev.length - 1; i >= 0; i -= 1) {
-        if (prev[i].role === 'assistant') {
-          lastIdx = i;
-          break;
+    if (events.length === lastEventCountRef.current && session.status !== 'Completed' && !session.finalAnswer) {
+      return;
+    }
+    lastEventCountRef.current = events.length;
+
+    const derived = deriveChatState([...events].reverse());
+    const sessionCompleted =
+      derived.completed ||
+      String(session.status || '').toLowerCase() === 'completed' ||
+      Boolean(session.finalAnswer);
+
+    queueMicrotask(() => {
+      onMessagesChange?.((prev) => {
+        let lastIdx = -1;
+        for (let i = prev.length - 1; i >= 0; i -= 1) {
+          if (prev[i].role === 'assistant') {
+            lastIdx = i;
+            break;
+          }
         }
-      }
-      if (lastIdx === -1) return prev;
-      const derived = deriveChatState(events, {
-        isRunning,
-        sessionStatus: session.status,
-        finalAnswer: session.finalAnswer,
-        generatedImages: session.generatedImages,
+        if (lastIdx === -1) return prev;
+        const last = prev[lastIdx];
+        const hasLiveProgress =
+          last.status === 'running' ||
+          isRunning ||
+          derived.thoughts.length > (last.thoughts?.length || 0) ||
+          (!last.finalAnswer && Boolean(session.finalAnswer || derived.finalAnswer));
+        if (!hasLiveProgress) return prev;
+
+        const nextImages =
+          Array.isArray(session.generatedImages) && session.generatedImages.length > 0
+            ? session.generatedImages
+            : last.images;
+        const next = {
+          ...last,
+          thoughts: derived.thoughts.length > 0 ? derived.thoughts : last.thoughts,
+          milestones: derived.milestones.length > 0 ? derived.milestones : last.milestones,
+          agyActivity: derived.agyActivity.length > 0 ? derived.agyActivity : last.agyActivity,
+          activeNode: derived.activeNode || null,
+          finalAnswer: session.finalAnswer || derived.finalAnswer || last.finalAnswer,
+          images: nextImages,
+          status: sessionCompleted || !isRunning ? 'completed' : 'running',
+          currentThought: derived.currentThought || last.currentThought,
+        };
+        const copy = [...prev];
+        copy[lastIdx] = next;
+        return copy;
       });
-      const last = prev[lastIdx];
-      const next = {
-        ...last,
-        thoughts: derived.thoughts.length > 0 ? derived.thoughts : last.thoughts,
-        milestones: derived.milestones,
-        agyActivity: derived.agyActivity,
-        activeNode: derived.activeNode,
-        finalAnswer: derived.finalAnswer || last.finalAnswer,
-        images: derived.images.length > 0 ? derived.images : last.images,
-        status: derived.status,
-        currentThought: derived.currentThought || last.currentThought,
-      };
-      const copy = [...prev];
-      copy[lastIdx] = next;
-      return copy;
     });
-  }, [events, isRunning, session.status, session.finalAnswer, session.generatedImages]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [events, isRunning, session.sessionId, session.status, session.finalAnswer, session.generatedImages]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const updateScroll = () => {
     const el = scrollRef.current;
@@ -158,12 +182,8 @@ export default function RemoteChatTab({
     }
   }, [messages.length, events.length]);
 
-  const vision = useVisionCapability({
-    items: attach.items,
-    provider: llmProvider,
-    model: customModel,
-    baseUrl: '',
-  });
+  const hasImages = attach.items.some((it) => it.kind === 'image' || it.preview);
+  const vision = useVisionCapability(hasImages, llmProvider, customModel, '');
   const vNote = visionNotice(attach.items, vision);
 
   const isFullAccess = executionMode === 'full_access';
