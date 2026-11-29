@@ -120,6 +120,7 @@ def get_metrics(
             "container_supported": True,
         },
         "context_cache": service.context_manager.get_metrics(),
+        "cli_pool": service.cli_pool.stats() if getattr(service, "cli_pool", None) is not None else None,
     }
     return APIResponse(data=metrics_data)
 

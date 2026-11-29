@@ -536,6 +536,7 @@ class CliSessionPool:
         ts = self._now(now)
         should_close = False
         discard_reason: str | None = reason
+        rotation_detail = ""
         overflow: list[tuple[str, Any]] = []
 
         with self._lock:
@@ -565,6 +566,12 @@ class CliSessionPool:
                     should_close = True
                     discard_reason = "context_rotated"
 
+                rotation_detail = (
+                    f" turns={entry.turns_used}/{self.max_turns} prompt_tokens={entry.last_prompt_tokens}/{self.max_prompt_tokens}"
+                    if discard_reason == "context_rotated"
+                    else ""
+                )
+
                 if should_close:
                     self._entries.pop(lease.chat_id, None)
                     self._record_reason_locked(discard_reason)
@@ -580,7 +587,12 @@ class CliSessionPool:
             _close_llm_safely(victim_llm)
 
         if should_close:
-            logger.info("[cli_pool] Descartado chat_id=%s (motivo=%s)", lease.chat_id, discard_reason or "closed")
+            logger.info(
+                "[cli_pool] Descartado chat_id=%s (motivo=%s%s)",
+                lease.chat_id,
+                discard_reason or "closed",
+                rotation_detail,
+            )
             _close_llm_safely(lease.llm)
             return False
         return True
@@ -639,6 +651,22 @@ class CliSessionPool:
         with self._lock:
             active = sum(1 for e in self._entries.values() if e.leased)
             idle = sum(1 for e in self._entries.values() if not e.leased)
+            hits = self._metrics.get("pool_hit", 0)
+            misses = self._metrics.get("pool_miss", 0)
+            total_reqs = hits + misses
+            hit_ratio = round(hits / total_reqs, 4) if total_reqs > 0 else 0.0
+            recycle_reasons = {
+                reason: self._metrics.get(reason, 0)
+                for reason in (
+                    "config_changed",
+                    "ttl_expired",
+                    "lru_evicted",
+                    "context_rotated",
+                    "aborted",
+                    "dead_or_aborted",
+                    "explicit_close",
+                )
+            }
             entries_info = [
                 {
                     "chat_id": e.chat_id,
@@ -660,6 +688,8 @@ class CliSessionPool:
                 "total": len(self._entries),
                 "active": active,
                 "idle": idle,
+                "hit_ratio": hit_ratio,
                 "metrics": dict(self._metrics),
+                "recycle_reasons": recycle_reasons,
                 "entries": entries_info,
             }

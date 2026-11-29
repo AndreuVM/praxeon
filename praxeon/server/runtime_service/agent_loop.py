@@ -419,6 +419,10 @@ class LoopContext:
             self.escalation_disabled_reason = "disabled_by_config"
             return False
 
+        if not getattr(self.agent_llm, "supports_runtime_reasoning_change", True):
+            self.escalation_disabled_reason = "fixed_effort_cli"
+            return False
+
         veto_rate = self.recoverable_vetoes_seen / max(1, self.step_idx)
         max_rate = (
             DEFAULT_REASONING_ESCALATION_MAX_VETO_RATE

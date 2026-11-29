@@ -232,6 +232,8 @@ class BaseAgentLLM(ABC):
 
     # True si el proveedor guarda la conversación en una sesión abierta: no hace falta comprimir el historial
     stateful_session = False
+    # False en CLIs cuyo `--effort` queda fijado al arrancar el subproceso (S1G-03 · R-083)
+    supports_runtime_reasoning_change = True
     # Tokens reales de la última llamada ({prompt_tokens, output_tokens, cached_tokens, reasoning_tokens}); None si no se informaron.
     # Invariante: output_tokens incluye siempre reasoning_tokens (total facturable de salida) y prompt_tokens incluye cached_tokens.
     last_usage: dict[str, int] | None = None
@@ -863,6 +865,7 @@ class ClaudeCLILLM(BaseAgentLLM):
     _STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
     MAX_SESSIONS = 4
     stateful_session = True   # la CLI guarda la conversación: el historial no se comprime
+    supports_runtime_reasoning_change = False  # --effort se fija en _open(); S1G-03 no muta ni reemplaza la sesión base (R-083)
     _NO_IMAGES = "[claude_cli] La CLI de Claude no admite imágenes por este canal: usa el proveedor Anthropic con su clave de API."
     _BINARY = "claude"
     _MISSING = "No se encuentra la CLI 'claude' en el PATH. Instálala e inicia sesión con tu cuenta (ejecuta 'claude' una vez)."
@@ -944,6 +947,20 @@ class ClaudeCLILLM(BaseAgentLLM):
             return True
         with self._live_lock:
             return any(s.aborted for s in self._live_sessions)
+
+    def set_reasoning_level(self, level: str | None) -> None:
+        """Fija el nivel base antes de `_open()`. Con un proceso CLI ya vivo (`--effort` fijo) no muta la sesión base (R-083)."""
+        normalized = normalize_reasoning_level(level)
+        if self.has_alive_session():
+            if normalized != self._reasoning_level:
+                logging.getLogger(__name__).debug(
+                    "[%s] Ignorando cambio de reasoning_level en caliente (%s -> %s): --effort fijo en proceso CLI vivo",
+                    self.provider_name,
+                    self._reasoning_level,
+                    normalized,
+                )
+            return
+        self._reasoning_level = normalized
 
     def has_alive_session(self) -> bool:
         """True si conserva al menos un subproceso CLI vivo y sin abortar."""
@@ -1198,6 +1215,7 @@ class _AgySession(_CliSession):
     state_dir: str | None = None                  # donde el hook deja sus eventos y PRAXEON el número de turno
     conversation_id: str | None = None
     turn = 0
+    events_offset = 0
     turn_started = 0.0
 
     def _encode(self, text: str) -> str:
@@ -1301,6 +1319,26 @@ class AgyCLILLM(ClaudeCLILLM):
     @property
     def enabled_tools(self) -> tuple[str, ...]:
         return self._tools
+
+    def prepare_warm_mission(self) -> bool:
+        """Prepara el subproceso `agy` caliente para una nueva misión aislando `mission_caps` y actividad (R-083).
+
+        Trunca `state_dir/hook_events.jsonl` y reinicia `events_offset = 0` y `turn = 0` para que los topes por misión
+        (`mission_caps`) cuenten solo la misión nueva, conservando `seen_artifacts` y `usage_totals` (deltas S1G-04).
+        """
+        if not super().prepare_warm_mission():
+            return False
+        from praxeon import agy_hook
+
+        with self._lock:
+            warm = self._warm_session
+            if isinstance(warm, _AgySession):
+                warm.turn = 0
+                warm.events_offset = 0
+                if warm.state_dir:
+                    agy_hook.reset_mission_state(warm.state_dir)
+            self._activity = {"tools": [], "denied": 0, "images": []}
+        return True
 
     @staticmethod
     def _quote(path: str) -> str:

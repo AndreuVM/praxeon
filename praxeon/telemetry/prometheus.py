@@ -201,6 +201,40 @@ class PrometheusMetricsExporter:
             except Exception:
                 logger.debug('No se pudieron calcular las métricas de caché de contexto', exc_info=True)
 
+        # Métricas del pool caliente de CLIs (`CliSessionPool`, R-083)
+        cli_pool = getattr(service, "cli_pool", None) if service is not None else None
+        if cli_pool is not None and hasattr(cli_pool, "stats"):
+            try:
+                p_stats = cli_pool.stats()
+                p_metrics = p_stats.get("metrics") or {}
+                p_reasons = p_stats.get("recycle_reasons") or {}
+
+                lines.append("# HELP praxeon_cli_pool_requests_total Total warm CLI pool acquire outcomes.")
+                lines.append("# TYPE praxeon_cli_pool_requests_total counter")
+                lines.append(f'praxeon_cli_pool_requests_total{{result="hit"}} {int(p_metrics.get("pool_hit", 0))}')
+                lines.append(f'praxeon_cli_pool_requests_total{{result="miss"}} {int(p_metrics.get("pool_miss", 0))}')
+
+                lines.append("# HELP praxeon_cli_pool_recycles_total Total CLI pool process recycles partitioned by reason.")
+                lines.append("# TYPE praxeon_cli_pool_recycles_total counter")
+                for reason in (
+                    "config_changed",
+                    "ttl_expired",
+                    "lru_evicted",
+                    "context_rotated",
+                    "aborted",
+                    "dead_or_aborted",
+                    "explicit_close",
+                ):
+                    val = int(p_reasons.get(reason, p_metrics.get(reason, 0)))
+                    lines.append(f'praxeon_cli_pool_recycles_total{{reason="{reason}"}} {val}')
+
+                lines.append("# HELP praxeon_cli_pool_entries Current number of CLI processes tracked in the pool.")
+                lines.append("# TYPE praxeon_cli_pool_entries gauge")
+                lines.append(f'praxeon_cli_pool_entries{{state="active"}} {int(p_stats.get("active", 0))}')
+                lines.append(f'praxeon_cli_pool_entries{{state="idle"}} {int(p_stats.get("idle", 0))}')
+            except Exception:  # noqa: BLE001 - telemetría best-effort no debe tumbar /metrics
+                logger.debug('No se pudieron exportar las métricas de CliSessionPool', exc_info=True)
+
         # Total de eventos emitidos
         total_events = sum(s.get("event_count", 0) for s in sessions)
         lines.append("# HELP praxeon_events_total Total lifecycle events emitted by EventBus.")

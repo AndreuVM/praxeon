@@ -173,6 +173,26 @@ def _append(path: str, record: dict[str, Any]) -> None:
         os.close(fd)
 
 
+def reset_mission_state(state_dir: str | os.PathLike[str]) -> None:
+    """Reinicia el contador por misión (`hook_events.jsonl` y `turn`) al reutilizar un proceso `agy` caliente (R-083).
+
+    Conserva `convs.txt` y `defined_subagents.txt` porque pertenecen al mismo proceso `agy` vivo,
+    mientras garantiza que `mission_caps` y `caps` por turno empiecen desde 0 en la nueva misión.
+    """
+    root = os.fspath(state_dir)
+    if not root or not os.path.isdir(root):
+        return
+    events_path = os.path.join(root, 'hook_events.jsonl')
+    fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+    turn_path = os.path.join(root, 'turn')
+    tfd = os.open(turn_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(tfd, b'0')
+    finally:
+        os.close(tfd)
+
+
 def _is_valid_type(val: Any, expected: tuple[type, ...]) -> bool:
     if isinstance(val, bool):
         return bool in expected
