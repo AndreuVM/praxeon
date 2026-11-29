@@ -52,6 +52,11 @@ class PairStartRequest(BaseModel):
         default=False,
         description="Confirmación explícita obligatoria en el escritorio cuando scope == 'total' (incluye Full Access)",
     )
+    relay_url: str | None = Field(
+        default=None,
+        max_length=256,
+        description="URL opcional del relay autoalojado a incluir en el sobre QR",
+    )
 
 
 class PairCompleteRequest(BaseModel):
@@ -105,19 +110,36 @@ def _clear_remote_cookies(response: Response) -> None:
     response.delete_cookie(key=AuthService.COOKIE_REFRESH_NAME, path="/")
 
 
+def _relay_connector(request: Request | None) -> Any | None:
+    if request is None:
+        return None
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "relay_connector", None)
+
+
 @router.get("/status", response_model=APIResponse[dict[str, Any]])
 def get_remote_status(
+    request: Request = None,  # type: ignore[assignment]
     _local: TenantContext = Depends(require_local_operator),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> APIResponse[dict[str, Any]]:
     """Estado del acceso remoto para el panel del escritorio (solo local)."""
     active_devices = remote_devices.list_devices(include_revoked=False)
+    connector = _relay_connector(request)
+    relay_info = (
+        connector.status_snapshot()
+        if connector is not None
+        else {"configured": False, "connected": False, "relay_url": None, "active_e2e_sessions": 0, "host_pub_fp": remote_devices.host_pub_fp}
+    )
     return APIResponse(
         data={
             "host_id": remote_devices.host_id,
+            "host_pub_fp": remote_devices.host_pub_fp,
             "paused": remote_devices.is_paused,
             "active_devices": len(active_devices),
             "active_ws_connections": ws_manager.active_remote_count(),
+            "relay": relay_info,
         }
     )
 
@@ -135,6 +157,7 @@ def start_pairing(
             device_name=req.device_name,
             ttl_seconds=req.ttl_seconds,
             confirm_total=req.confirm_total,
+            relay_url=req.relay_url,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -275,10 +298,11 @@ def list_remote_devices(
 @router.post("/devices/{device_id}/revoke", response_model=APIResponse[dict[str, Any]])
 async def revoke_remote_device(
     device_id: str,
+    request: Request = None,  # type: ignore[assignment]
     _local: TenantContext = Depends(require_local_operator),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> APIResponse[dict[str, Any]]:
-    """Revoca inmediatamente un dispositivo emparejado y cierra sus WebSockets activos (solo escritorio local)."""
+    """Revoca inmediatamente un dispositivo emparejado y cierra sus WebSockets y sesiones E2E activas (solo local)."""
     revoked = remote_devices.revoke_device(device_id)
     if not revoked:
         existing = remote_devices.get_device(device_id)
@@ -288,43 +312,53 @@ async def revoke_remote_device(
                 detail=f"Dispositivo remoto '{device_id}' no encontrado.",
             )
     disconnected = await ws_manager.disconnect_device(device_id, reason="Dispositivo revocado desde el escritorio.")
+    connector = _relay_connector(request)
+    disconnected_e2e = await connector.disconnect_device(device_id) if connector is not None else 0
     return APIResponse(
         data={
             "device_id": device_id,
             "revoked": True,
             "already_revoked": not revoked,
             "disconnected_ws": disconnected,
+            "disconnected_e2e": disconnected_e2e,
         }
     )
 
 
 @router.post("/devices/revoke-all", response_model=APIResponse[dict[str, Any]])
 async def revoke_all_remote_devices(
+    request: Request = None,  # type: ignore[assignment]
     _local: TenantContext = Depends(require_local_operator),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> APIResponse[dict[str, Any]]:
-    """Revoca todos los dispositivos emparejados y corta todos los WebSockets remotos activos (solo local)."""
+    """Revoca todos los dispositivos emparejados y corta todos los WebSockets y túneles E2E activos (solo local)."""
     revoked_count = remote_devices.revoke_all_devices()
     disconnected = await ws_manager.disconnect_all_remote(
         reason="Todos los dispositivos remotos fueron revocados desde el escritorio."
     )
+    connector = _relay_connector(request)
+    disconnected_e2e = await connector.disconnect_all() if connector is not None else 0
     return APIResponse(
         data={
             "revoked_count": revoked_count,
             "disconnected_ws": disconnected,
+            "disconnected_e2e": disconnected_e2e,
         }
     )
 
 
 @router.post("/pause", response_model=APIResponse[dict[str, Any]])
 async def pause_remote_access(
+    request: Request = None,  # type: ignore[assignment]
     _local: TenantContext = Depends(require_local_operator),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> APIResponse[dict[str, Any]]:
-    """Interruptor «Pausar acceso remoto»: rechaza peticiones remotas y cierra WebSockets remotos sin tocar sesiones locales."""
+    """Interruptor «Pausar acceso remoto»: corta WebSockets remotos y desconecta el conector del relay sin tocar sesiones locales."""
     remote_devices.set_paused(True)
     disconnected = await ws_manager.disconnect_all_remote(reason=REMOTE_PAUSED_DETAIL)
-    return APIResponse(data={"paused": True, "disconnected_ws": disconnected})
+    connector = _relay_connector(request)
+    disconnected_e2e = await connector.on_pause() if connector is not None else 0
+    return APIResponse(data={"paused": True, "disconnected_ws": disconnected, "disconnected_e2e": disconnected_e2e})
 
 
 @router.post("/resume", response_model=APIResponse[dict[str, Any]])
@@ -335,6 +369,44 @@ def resume_remote_access(
     """Reanuda el acceso remoto previamente pausado desde el escritorio local."""
     remote_devices.set_paused(False)
     return APIResponse(data={"paused": False})
+
+
+@router.post("/host-identity/rotate", response_model=APIResponse[dict[str, Any]])
+async def rotate_host_identity(
+    request: Request = None,  # type: ignore[assignment]
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Rota el par ECDSA P-256 del escritorio y cierra las sesiones E2E en curso (solo local)."""
+    rotated = remote_devices.rotate_host_identity()
+    connector = _relay_connector(request)
+    disconnected_e2e = await connector.disconnect_all(reason="Clave de identidad del host rotada.") if connector is not None else 0
+    return APIResponse(data={**rotated, "disconnected_e2e": disconnected_e2e})
+
+
+@router.post("/devices/{device_id}/rotate-operator-token", response_model=APIResponse[dict[str, Any]])
+async def rotate_device_operator_token(
+    device_id: str,
+    request: Request = None,  # type: ignore[assignment]
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Rota el `X-Remote-Operator-Token` de un dispositivo activo `total` y cierra sus canales activos (solo local)."""
+    try:
+        new_token = remote_devices.rotate_device_operator_token(device_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    disconnected_ws = await ws_manager.disconnect_device(device_id, reason="Credenciales rotadas desde el escritorio.")
+    connector = _relay_connector(request)
+    disconnected_e2e = await connector.disconnect_device(device_id, reason="Credenciales rotadas.") if connector is not None else 0
+    return APIResponse(
+        data={
+            "device_id": device_id,
+            "remote_operator_token": new_token,
+            "disconnected_ws": disconnected_ws,
+            "disconnected_e2e": disconnected_e2e,
+        }
+    )
 
 
 @router.get("/audit", response_model=APIResponse[list[dict[str, Any]]])

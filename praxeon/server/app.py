@@ -1,6 +1,8 @@
 """Punto de entrada y configuración de la aplicación FastAPI de PRAXEON 1.0 (praxeon/server/app.py)."""
 
 import argparse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import mimetypes
 import os
 import secrets
@@ -81,6 +83,17 @@ def create_app(
 
     origins = validate_security_profile(prof)
 
+    @asynccontextmanager
+    async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        connector = getattr(fastapi_app.state, "relay_connector", None)
+        if connector is not None and connector.configured:
+            connector.start()
+        try:
+            yield
+        finally:
+            if connector is not None:
+                await connector.stop()
+
     app = FastAPI(
         title="PRAXEON Web Server",
         version=__version__,
@@ -88,11 +101,19 @@ def create_app(
         docs_url=None if prof == "production" else "/docs",
         redoc_url=None if prof == "production" else "/redoc",
         openapi_url=None if prof == "production" else "/openapi.json",
+        lifespan=_lifespan,
     )
     app.state.security_profile = prof
     # Cada aplicación atiende con su servicio: el indicado o el del proceso, construido en praxeon.server.bootstrap
     app.state.service = service if service is not None else get_runtime_service()
     app.state.service.security_profile = prof
+
+    from praxeon.server.remote_connector import RelayHostConnector
+
+    app.state.relay_connector = RelayHostConnector(
+        app=app,
+        remote_devices=app.state.service.get_remote_device_service(),
+    )
 
     is_prod = (prof == "production")
     cors_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] if is_prod else ["*"]

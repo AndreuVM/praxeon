@@ -254,6 +254,9 @@ class RemoteDeviceStore(SqliteStore):
             "CREATE INDEX IF NOT EXISTS idx_revoked_device_jtis_exp ON revoked_device_jtis (exp)",
             "CREATE INDEX IF NOT EXISTS idx_pairing_expires ON pairing_challenges (expires_at)",
         ),
+        (
+            "ALTER TABLE devices ADD COLUMN e2e_pub_key TEXT",
+        ),
     )
 
     def __init__(self, db_path: str | None = None) -> None:
@@ -343,6 +346,23 @@ class RemoteDeviceStore(SqliteStore):
             finally:
                 self._close_conn(conn)
 
+    def has_valid_pairing_challenge(self, pair_id: str, now: float) -> bool:
+        """Comprueba sin consumir si un reto de emparejamiento existe, no ha caducado ni ha sido usado."""
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT expires_at, consumed_at
+                    FROM pairing_challenges
+                    WHERE pair_id = ?
+                    """,
+                    (pair_id,),
+                ).fetchone()
+                return row is not None and row["consumed_at"] is None and float(row["expires_at"]) >= now
+            finally:
+                self._close_conn(conn)
+
     def consume_pairing_and_create_device(
         self,
         *,
@@ -351,6 +371,7 @@ class RemoteDeviceStore(SqliteStore):
         pepper: str,
         device_name: str | None,
         now: float,
+        e2e_pub_key: str | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         """Consume atómicamente un reto QR válido y crea el dispositivo persistente en la misma transacción."""
         with self._lock:
@@ -395,10 +416,10 @@ class RemoteDeviceStore(SqliteStore):
                         """
                         INSERT INTO devices
                             (device_id, name, scope, created_at, last_seen_at, revoked_at,
-                             operator_key_hash, operator_key_salt, token_version)
-                        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1)
+                             operator_key_hash, operator_key_salt, token_version, e2e_pub_key)
+                        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?)
                         """,
-                        (device_id, final_name, scope.value, now, now, op_hash, op_salt),
+                        (device_id, final_name, scope.value, now, now, op_hash, op_salt, e2e_pub_key),
                     )
                     conn.commit()
                     record = {
@@ -409,6 +430,7 @@ class RemoteDeviceStore(SqliteStore):
                         "last_seen_at": now,
                         "revoked_at": None,
                         "has_operator_key": op_hash is not None,
+                        "e2e_pub_key": e2e_pub_key,
                         "token_version": 1,  # nosec B105 - contador entero de versión de credenciales, no es una contraseña
                     }
                     return record, operator_token
@@ -426,7 +448,7 @@ class RemoteDeviceStore(SqliteStore):
                 row = conn.execute(
                     """
                     SELECT device_id, name, scope, created_at, last_seen_at, revoked_at,
-                           operator_key_hash, operator_key_salt, token_version
+                           operator_key_hash, operator_key_salt, token_version, e2e_pub_key
                     FROM devices
                     WHERE device_id = ?
                     """,
@@ -442,13 +464,32 @@ class RemoteDeviceStore(SqliteStore):
             try:
                 sql = (
                     "SELECT device_id, name, scope, created_at, last_seen_at, revoked_at, "
-                    "operator_key_hash, token_version FROM devices "
+                    "operator_key_hash, token_version, e2e_pub_key FROM devices "
                 )
                 if not include_revoked:
                     sql += "WHERE revoked_at IS NULL "
                 sql += "ORDER BY created_at DESC"
                 rows = conn.execute(sql).fetchall()
                 return [dict(r) for r in rows]
+            finally:
+                self._close_conn(conn)
+
+    def rotate_device_operator_key(self, device_id: str, op_hash: str, op_salt: str, now: float) -> bool:
+        """Rota el hash del token de operador e incrementa token_version para un dispositivo activo 'total'."""
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE devices
+                        SET operator_key_hash = ?, operator_key_salt = ?,
+                            token_version = token_version + 1, last_seen_at = ?
+                        WHERE device_id = ? AND revoked_at IS NULL AND scope = ?
+                        """,
+                        (op_hash, op_salt, now, device_id, RemoteScope.TOTAL.value),
+                    )
+                    return cur.rowcount > 0
             finally:
                 self._close_conn(conn)
 
@@ -595,11 +636,75 @@ class RemoteDeviceService:
         paused_raw = self._store.get_meta("remote_paused")
         self._paused = paused_raw == "1"
         self._last_seen_cache: dict[str, float] = {}
+        self._host_identity: Any | None = None
 
     @property
     def host_id(self) -> str:
         """Identificador opaco de 128 bits de esta instalación (sin hostname ni usuario del SO)."""
         return self._host_id
+
+    def get_host_identity(self) -> Any:
+        """Devuelve (o crea de forma persistente) el par de identidad ECDSA P-256 del escritorio."""
+        with self._lock:
+            if self._host_identity is not None:
+                return self._host_identity
+        from praxeon.server.remote_e2e import IdentityKeyPair
+
+        pem_str = self._store.get_or_create_meta(
+            "host_identity_pem",
+            lambda: IdentityKeyPair.generate().to_pem_bytes().decode("ascii"),
+        )
+        identity = IdentityKeyPair.from_pem(pem_str.encode("ascii"))
+        with self._lock:
+            self._host_identity = identity
+        return identity
+
+    @property
+    def host_pub_fp(self) -> str | None:
+        """Huella SHA-256 de la clave pública E2E del host (None si no está instalado `cryptography`)."""
+        try:
+            identity = self.get_host_identity()
+            return str(identity.fingerprint)
+        except ImportError:
+            return None
+
+    def rotate_host_identity(self) -> dict[str, str]:
+        """Rota el par ECDSA P-256 del escritorio; invalida la huella anterior en clientes no re-emparejados."""
+        from praxeon.server.remote_e2e import IdentityKeyPair
+
+        old_fp = self.host_pub_fp or ""
+        fresh = IdentityKeyPair.generate()
+        self._store.set_meta("host_identity_pem", fresh.to_pem_bytes().decode("ascii"))
+        with self._lock:
+            self._host_identity = fresh
+        return {
+            "previous_fingerprint": old_fp,
+            "new_fingerprint": fresh.fingerprint,
+            "host_identity_pub": fresh.public_b64,
+        }
+
+    def rotate_device_operator_token(self, device_id: str) -> str:
+        """Rota el token de operador remoto (`rop_…`) de un dispositivo activo con alcance `total`."""
+        new_token = f"rop_{secrets.token_urlsafe(24)}"
+        op_hash, op_salt = _hash_operator_secret(new_token)
+        updated = self._store.rotate_device_operator_key(device_id, op_hash, op_salt, time.time())
+        if not updated:
+            raise ValueError(f"No existe un dispositivo activo con alcance 'total' para '{device_id}'.")
+        return new_token
+
+    def has_valid_pairing_challenge(self, pair_id: str) -> bool:
+        """Indica si `pair_id` corresponde a un reto QR vigente y sin consumir."""
+        if not pair_id:
+            return False
+        return self._store.has_valid_pairing_challenge(pair_id.strip(), time.time())
+
+    def get_device_e2e_pub_key(self, device_id: str) -> str | None:
+        """Devuelve la clave pública P-256 registrada de un dispositivo activo y no revocado."""
+        row = self._store.get_device_row(device_id)
+        if row is None or row.get("revoked_at") is not None:
+            return None
+        val = row.get("e2e_pub_key")
+        return str(val) if isinstance(val, str) and val.strip() else None
 
     @property
     def is_paused(self) -> bool:
@@ -625,6 +730,7 @@ class RemoteDeviceService:
             "last_seen_at": _iso_from_ts(float(row["last_seen_at"])) if row.get("last_seen_at") is not None else None,
             "revoked_at": _iso_from_ts(float(row["revoked_at"])) if row.get("revoked_at") is not None else None,
             "has_operator_key": bool(row.get("has_operator_key") or row.get("operator_key_hash")),
+            "has_e2e_key": bool(row.get("e2e_pub_key")),
         }
 
     def start_pairing(
@@ -634,6 +740,7 @@ class RemoteDeviceService:
         device_name: str | None = None,
         ttl_seconds: int = DEFAULT_PAIRING_TTL_SECONDS,
         confirm_total: bool = False,
+        relay_url: str | None = None,
     ) -> dict[str, Any]:
         """Inicia un reto de emparejamiento físico (solo invocable desde el escritorio local)."""
         resolved_scope = scope if isinstance(scope, RemoteScope) else RemoteScope(str(scope).strip().lower())
@@ -666,6 +773,8 @@ class RemoteDeviceService:
         )
 
         expires_iso = _iso_from_ts(expires_at)
+        host_fp = self.host_pub_fp
+        eff_relay_url = (relay_url or os.environ.get("PRAXEON_RELAY_URL") or "").strip() or None
         qr_payload: dict[str, Any] = {
             "v": 1,
             "host_id": self._host_id,
@@ -674,6 +783,10 @@ class RemoteDeviceService:
             "scope": resolved_scope.value,
             "expires_at": expires_iso,
         }
+        if host_fp:
+            qr_payload["host_pub_fp"] = host_fp
+        if eff_relay_url:
+            qr_payload["relay_url"] = eff_relay_url
         return {
             "pair_id": pair_id,
             "pair_secret": pair_secret,
@@ -681,6 +794,8 @@ class RemoteDeviceService:
             "scope": resolved_scope.value,
             "expires_in": ttl_seconds,
             "expires_at": expires_iso,
+            "host_pub_fp": host_fp,
+            "relay_url": eff_relay_url,
             "qr_payload": qr_payload,
         }
 
@@ -736,10 +851,16 @@ class RemoteDeviceService:
         pair_id: str,
         pair_secret: str,
         device_name: str | None = None,
+        e2e_pub_key: str | None = None,
     ) -> dict[str, Any]:
         """Completa el emparejamiento consumiendo atómicamente el reto QR y emitiendo credenciales del dispositivo."""
         if not pair_id or not pair_secret:
             raise ValueError("Código de emparejamiento inválido o caducado.")
+        normalized_e2e_pub: str | None = None
+        if e2e_pub_key:
+            from praxeon.server.remote_e2e import decode_public_key_raw, encode_public_key_raw
+
+            normalized_e2e_pub = encode_public_key_raw(decode_public_key_raw(e2e_pub_key.strip()))
         now = time.time()
         record, operator_token = self._store.consume_pairing_and_create_device(
             pair_id=pair_id.strip(),
@@ -747,6 +868,7 @@ class RemoteDeviceService:
             pepper=self._jwt_secret,
             device_name=device_name,
             now=now,
+            e2e_pub_key=normalized_e2e_pub,
         )
         scope = RemoteScope(str(record["scope"]))
         tokens = self._issue_device_tokens(

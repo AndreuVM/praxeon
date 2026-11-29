@@ -28,6 +28,7 @@ let inMemoryApiKey = (typeof window !== 'undefined' && window.__PRAXEON_API_KEY_
 let inMemoryRemoteOperatorToken = null;
 let remoteSessionActive = false;
 let inflightRemoteRefresh = null;
+let activeRelayTunnel = null;
 
 /**
  * Almacén de sesión: la clave vive solo mientras la ventana/pestaña esté abierta (nunca en localStorage,
@@ -149,10 +150,21 @@ export function setRemoteAuthActive(active) {
   remoteSessionActive = Boolean(active);
 }
 
+/** Registra o limpia un cliente de túnel E2E (`RelayTunnelClient`) para enrutar HTTP y WS cifrados. */
+export function setRelayTunnelClient(tunnelClient) {
+  activeRelayTunnel = tunnelClient || null;
+  if (activeRelayTunnel) remoteSessionActive = true;
+}
+
+export function getRelayTunnelClient() {
+  return activeRelayTunnel;
+}
+
 export function _resetRemoteAuthStateForTests() {
   inMemoryRemoteOperatorToken = null;
   remoteSessionActive = false;
   inflightRemoteRefresh = null;
+  activeRelayTunnel = null;
 }
 
 function isAuthBootstrapOrRefreshUrl(url) {
@@ -240,6 +252,17 @@ export async function authFetch(url, options = {}) {
     credentials: fetchOpts.credentials ?? 'same-origin',
     headers: buildHeaders(),
   };
+
+  // Si hay un túnel E2E sobre relay activo, enrutar toda llamada /v1/* cifrada de extremo a extremo
+  if (activeRelayTunnel && String(url || '').startsWith(API_BASE)) {
+    const res = await activeRelayTunnel.request(url, requestInit);
+    if (res.status === 503) {
+      dispatchWindowEvent('praxeon:remote-paused', { url, status: 503, timestamp: Date.now() });
+    } else if (res.status === 401) {
+      dispatchWindowEvent('praxeon:remote-revoked', { url, status: 401, timestamp: Date.now() });
+    }
+    return res;
+  }
 
   let res = await fetch(url, requestInit);
 
@@ -568,6 +591,59 @@ export async function fetchWebSocketTicket(sessionId) {
  * Soporta gap recovery transparente pasando after_sequence y autenticación por ticket efímero.
  */
 export function createWebSocketStream(sessionId, onMessage, onStatusChange, getLastSequence = () => 0) {
+  if (activeRelayTunnel) {
+    let closedManually = false;
+    let streamHandle = null;
+    const openTunnelStream = () => {
+      if (closedManually) return;
+      const lastSeq = typeof getLastSequence === 'function' ? (getLastSequence() || 0) : (getLastSequence || 0);
+      onStatusChange?.('connecting');
+      streamHandle = activeRelayTunnel.openStream(
+        `/v1/sessions/${encodeURIComponent(sessionId)}/stream?after_sequence=${lastSeq}`,
+        {
+          onOpen: () => {
+            onStatusChange?.('connected');
+            const latestSeq = typeof getLastSequence === 'function' ? (getLastSequence() || 0) : (getLastSequence || 0);
+            streamHandle?.send({ action: 'sync', after_sequence: latestSeq });
+          },
+          onMessage: (text) => {
+            try {
+              onMessage?.(JSON.parse(text));
+            } catch (e) {
+              console.error('[E2E WS Parse Error]', e);
+            }
+          },
+          onClose: (code, reason) => {
+            const low = String(reason || '').toLowerCase();
+            if (code === 1008 && low.includes('revocad')) {
+              onStatusChange?.('revoked', { code, reason });
+              dispatchWindowEvent('praxeon:remote-revoked', { sessionId, code, reason, timestamp: Date.now() });
+              return;
+            }
+            if (code === 1008 && low.includes('pausad')) {
+              onStatusChange?.('paused', { code, reason });
+              dispatchWindowEvent('praxeon:remote-paused', { sessionId, code, reason, timestamp: Date.now() });
+            } else {
+              onStatusChange?.('disconnected', { code, reason });
+            }
+          },
+        },
+      );
+    };
+    openTunnelStream();
+    return {
+      send: (msg) => streamHandle?.send(msg),
+      reconnectNow: () => {
+        streamHandle?.close(1000, 'reconnect');
+        openTunnelStream();
+      },
+      close: () => {
+        closedManually = true;
+        streamHandle?.close(1000, 'manual_close');
+      },
+    };
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws = null;
   let isClosedManually = false;
