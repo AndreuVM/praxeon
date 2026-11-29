@@ -13,7 +13,7 @@ import * as api from '../../services/api';
 import { logoutRemoteDevice } from '../../services/remoteApi';
 import { AgentSession } from '../../state/agentSession';
 import useAgentSession from '../../state/useAgentSession';
-import { approvalQueue } from '../../utils/approvals';
+import { pendingApprovals } from '../../utils/approvals';
 import { buildCascadeDecisionModel } from '../../utils/cascadeConfig';
 import { rebuildChatFromSession } from '../../utils/chatFromEvents';
 import { chatRegistry, loadChatConfig, persistChatConfig } from '../../utils/chatStore';
@@ -275,13 +275,10 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   };
 
   // Aprobaciones pendientes (decisiones REVIEW + nodos de workflow)
-  const pendingDecisions = useMemo(() => {
-    const fakeRegistry = {
-      ids: () => ['mobile'],
-      get: () => agent,
-    };
-    return approvalQueue(fakeRegistry);
-  }, [agent, decisionsMap, nodes]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pendingDecisions = useMemo(
+    () => pendingApprovals({ isRunning, decisionsMap }),
+    [isRunning, decisionsMap],
+  );
 
   const workflowActions = useMemo(
     () => extractPendingWorkflowActions(events, session),

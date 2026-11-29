@@ -120,30 +120,34 @@ export default function App() {
 
   if (shellMode === 'remote-pair') {
     return (
-      <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando emparejamiento…</div>}>
-        <RemotePairingView
-          onPaired={() => probeIdentity()}
-          onLocalKeyEntered={() => probeIdentity()}
-        />
-      </Suspense>
+      <ErrorBoundary>
+        <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando emparejamiento…</div>}>
+          <RemotePairingView
+            onPaired={() => probeIdentity()}
+            onLocalKeyEntered={() => probeIdentity()}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
   if (shellMode === 'remote-app') {
     return (
-      <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando PRAXEON móvil…</div>}>
-        <RemoteApp
-          authMe={authMe}
-          onLoggedOut={() => {
-            setAuthMe(null);
-            setAuthState('unauthenticated');
-          }}
-          onRevoked={() => {
-            setAuthMe(null);
-            setAuthState('unauthenticated');
-          }}
-        />
-      </Suspense>
+      <ErrorBoundary>
+        <Suspense fallback={<div className="remote-auth-shell" style={{ color: 'var(--muted)' }}>Cargando PRAXEON móvil…</div>}>
+          <RemoteApp
+            authMe={authMe}
+            onLoggedOut={() => {
+              setAuthMe(null);
+              setAuthState('unauthenticated');
+            }}
+            onRevoked={() => {
+              setAuthMe(null);
+              setAuthState('unauthenticated');
+            }}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
