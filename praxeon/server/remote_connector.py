@@ -407,19 +407,19 @@ class RelayHostConnector:
         return len(targets)
 
     async def _teardown_peer(self, key: tuple[str, str], *, reason: str = "", notify_relay: bool = False) -> None:
+        dev_id, conn_id = key
         peer = self._peers.pop(key, None)
-        if peer is None:
-            return
-        for stream in list(peer.streams.values()):
-            await stream.close_from_client(code=1008)
-        peer.streams.clear()
-        if notify_relay and self._outbound_send is not None:
+        if peer is not None:
+            for stream in list(peer.streams.values()):
+                await stream.close_from_client(code=1008)
+            peer.streams.clear()
+        if notify_relay and self._outbound_send is not None and dev_id and conn_id:
             close_env = {
                 "v": PROTOCOL_VERSION,
                 "type": "e2e_close",
                 "host_id": self.remote_devices.host_id,
-                "device_id": peer.device_id,
-                "conn_id": peer.conn_id,
+                "device_id": dev_id,
+                "conn_id": conn_id,
                 "dir": "h2c",
                 "reason": reason[:100],
             }
@@ -480,9 +480,9 @@ class RelayHostConnector:
             await self._teardown_peer(key, notify_relay=False)
             return
 
-        # Si el acceso remoto está pausado, rechazar silenciosamente y limpiar
+        # Si el acceso remoto está pausado, rechazar de inmediato y cerrar el canal
         if self.remote_devices.is_paused:
-            await self._teardown_peer(key, reason="Acceso remoto pausado.", notify_relay=True)
+            await self._teardown_peer(key, reason="remote_paused", notify_relay=True)
             return
 
         if mtype == "e2e_handshake":
@@ -496,7 +496,7 @@ class RelayHostConnector:
                 )
             except (E2EHandshakeError, E2EError) as exc:
                 logger.info("Handshake E2E rechazado para %s: %s", dev_id[:12], exc)
-                await self._teardown_peer(key, reason=str(exc), notify_relay=True)
+                await self._teardown_peer(key, reason="handshake_rejected", notify_relay=True)
                 return
 
             # Reemplazar cualquier sesión previa con el mismo (device_id, conn_id)

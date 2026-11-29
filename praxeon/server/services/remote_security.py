@@ -205,6 +205,93 @@ class RemoteAuditLog:
             return []
         return list(reversed(list(loaded)))
 
+    def summarize_recent(self, limit: int = 200) -> dict[str, Any]:
+        """Genera métricas agregadas y alertas ante anomalías sobre las últimas `limit` entradas remotas."""
+        entries = self.read_recent(limit=limit)
+        allowed = 0
+        denied = 0
+        rate_limited = 0
+        paused_hits = 0
+        full_access_events = 0
+        by_device: dict[str, dict[str, Any]] = {}
+
+        for e in entries:
+            outcome = str(e.get("outcome") or "")
+            status_code = int(e.get("status") or 0)
+            if outcome == "allowed":
+                allowed += 1
+            elif outcome == "denied" or status_code in (401, 403):
+                denied += 1
+            elif outcome == "rate_limited" or status_code == 429:
+                rate_limited += 1
+            elif outcome == "paused" or status_code == 503:
+                paused_hits += 1
+
+            if str(e.get("execution_mode") or "").lower() == "full_access":
+                full_access_events += 1
+
+            dev_id = str(e.get("device_id") or "anonimo")
+            slot = by_device.setdefault(
+                dev_id,
+                {
+                    "device_id": e.get("device_id"),
+                    "device_name": e.get("device_name") or dev_id,
+                    "scope": e.get("scope"),
+                    "total": 0,
+                    "denied": 0,
+                    "rate_limited": 0,
+                    "full_access": 0,
+                },
+            )
+            slot["total"] += 1
+            if outcome == "denied" or status_code in (401, 403):
+                slot["denied"] += 1
+            if outcome == "rate_limited" or status_code == 429:
+                slot["rate_limited"] += 1
+            if str(e.get("execution_mode") or "").lower() == "full_access":
+                slot["full_access"] += 1
+
+        anomalies: list[dict[str, Any]] = []
+        if rate_limited > 0:
+            anomalies.append(
+                {
+                    "code": "rate_limit_triggered",
+                    "severity": "high",
+                    "count": rate_limited,
+                    "message": f"Se registraron {rate_limited} bloqueo(s) por límite de tasa (HTTP 429).",
+                }
+            )
+        if denied >= 3:
+            anomalies.append(
+                {
+                    "code": "repeated_denials",
+                    "severity": "high" if denied >= 10 else "medium",
+                    "count": denied,
+                    "message": f"Se detectaron {denied} intento(s) remotos denegados o no autorizados (401/403).",
+                }
+            )
+        if full_access_events > 0:
+            anomalies.append(
+                {
+                    "code": "remote_full_access_activity",
+                    "severity": "info",
+                    "count": full_access_events,
+                    "message": f"{full_access_events} operación(es) remota(s) en modo Full Access registradas.",
+                }
+            )
+
+        return {
+            "total": len(entries),
+            "allowed": allowed,
+            "denied": denied,
+            "rate_limited": rate_limited,
+            "paused": paused_hits,
+            "full_access": full_access_events,
+            "anomalies": anomalies,
+            "by_device": list(by_device.values()),
+            "entries": entries,
+        }
+
 
 class RemoteSecurityGuard:
     """Agrupa limitadores de tasa, bloqueos temporales y auditoría append-only por instancia de servidor."""

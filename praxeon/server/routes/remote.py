@@ -417,3 +417,13 @@ def list_remote_audit(
 ) -> APIResponse[list[dict[str, Any]]]:
     """Devuelve las entradas recientes de auditoría remota (sin tokens ni payloads; solo escritorio local)."""
     return APIResponse(data=remote_guard.audit.read_recent(limit=limit))
+
+
+@router.get("/audit/summary", response_model=APIResponse[dict[str, Any]])
+def summarize_remote_audit(
+    limit: int = Query(default=200, ge=1, le=500),
+    _local: TenantContext = Depends(require_local_operator),
+    remote_guard: RemoteSecurityGuard = Depends(get_remote_security_guard),
+) -> APIResponse[dict[str, Any]]:
+    """Resumen de auditoría remota con contadores por dispositivo y alertas ante anomalías (solo escritorio local)."""
+    return APIResponse(data=remote_guard.audit.summarize_recent(limit=limit))

@@ -89,6 +89,10 @@ export async function pairOverRelay({
           fail(new Error(msg.detail || msg.code || 'Error del relay durante el emparejamiento.'));
           return;
         }
+        if (msg.type === 'e2e_close') {
+          fail(new Error(msg.reason || 'Emparejamiento rechazado o cerrado por el escritorio.'));
+          return;
+        }
         if (msg.type === 'attached') {
           handshake = await createClientHandshake({
             identity,
@@ -213,6 +217,13 @@ export class RelayTunnelClient {
           const msg = JSON.parse(event.data);
           if (msg.type === 'error') {
             rejectReady(new Error(msg.detail || msg.code || 'Error del relay'));
+            return;
+          }
+          if (msg.type === 'e2e_close') {
+            const reason = msg.reason || 'Sesión E2E cerrada por el escritorio.';
+            this.session = null;
+            rejectReady(new Error(reason));
+            try { ws.close(1008, reason.slice(0, 100)); } catch { /* noop */ }
             return;
           }
           if (msg.type === 'attached') {

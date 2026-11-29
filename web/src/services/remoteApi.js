@@ -215,3 +215,23 @@ export async function fetchRemoteAudit(limit = 100) {
   if (!res.ok) throw await parseError(res);
   return (await res.json()).data || [];
 }
+
+export async function fetchRemoteAuditSummary(limit = 200) {
+  const res = await authFetch(`${REMOTE_BASE}/audit/summary?limit=${encodeURIComponent(limit)}`);
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}
+
+export async function rotateHostIdentity() {
+  const res = await authFetch(`${REMOTE_BASE}/host-identity/rotate`, { method: 'POST' });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}
+
+export async function rotateDeviceOperatorToken(deviceId) {
+  const res = await authFetch(`${REMOTE_BASE}/devices/${encodeURIComponent(deviceId)}/rotate-operator-token`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}

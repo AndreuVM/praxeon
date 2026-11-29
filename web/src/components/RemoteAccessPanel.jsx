@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  KeyRound,
   Pause,
   Play,
   QrCode,
@@ -13,13 +14,15 @@ import {
   X,
 } from 'lucide-react';
 import {
-  fetchRemoteAudit,
+  fetchRemoteAuditSummary,
   fetchRemoteDevices,
   fetchRemoteStatus,
   pauseRemoteAccess,
   resumeRemoteAccess,
   revokeAllRemoteDevices,
   revokeRemoteDevice,
+  rotateDeviceOperatorToken,
+  rotateHostIdentity,
   startRemotePairing,
 } from '../services/remoteApi';
 import { confirmDialog } from './Dialogs';
@@ -126,20 +129,24 @@ export default function RemoteAccessPanel() {
   const [remainingSec, setRemainingSec] = useState(0);
   const [copiedField, setCopiedField] = useState('');
 
-  // Auditoría
-  const [auditEntries, setAuditEntries] = useState([]);
-  const [auditLoaded, setAuditLoaded] = useState(false);
+  // Auditoría, alertas y rotación de credenciales (AR-12)
+  const [auditSummary, setAuditSummary] = useState(null);
+  const [auditFilter, setAuditFilter] = useState('all'); // all | denied | rate_limited | full_access
+  const [auditQuery, setAuditQuery] = useState('');
   const [auditLoading, setAuditLoading] = useState(false);
+  const [rotatedOpToken, setRotatedOpToken] = useState(null); // { deviceName, token }
 
   const loadAll = useCallback(async (withRevoked = includeRevoked) => {
     setLoading(true);
     try {
-      const [st, devs] = await Promise.all([
+      const [st, devs, summary] = await Promise.all([
         fetchRemoteStatus(),
         fetchRemoteDevices(withRevoked),
+        fetchRemoteAuditSummary(200).catch(() => null),
       ]);
       setStatus(st);
       setDevices(devs);
+      if (summary) setAuditSummary(summary);
     } catch (err) {
       setFeedback({ ok: false, text: err?.message || 'No se pudo consultar el estado del acceso remoto.' });
     } finally {
@@ -288,13 +295,49 @@ export default function RemoteAccessPanel() {
   const loadAudit = async () => {
     setAuditLoading(true);
     try {
-      const list = await fetchRemoteAudit(50);
-      setAuditEntries(list);
-      setAuditLoaded(true);
+      const summary = await fetchRemoteAuditSummary(200);
+      setAuditSummary(summary);
     } catch (err) {
       setFeedback({ ok: false, text: err?.message || 'No se pudo cargar la auditoría remota.' });
     } finally {
       setAuditLoading(false);
+    }
+  };
+
+  const handleRotateHostIdentity = async () => {
+    const ok = await confirmDialog(
+      '¿Rotar la clave de identidad E2E (P-256) de este escritorio? Se cerrarán las sesiones activas por relay y los dispositivos conectados vía relay deberán verificar la nueva huella.',
+      { title: 'Rotar identidad del host', confirmLabel: 'Rotar identidad', danger: true },
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await rotateHostIdentity();
+      setFeedback({ ok: true, text: `Identidad E2E rotada. Nueva huella: ${String(res?.new_fingerprint || '').slice(0, 16)}…` });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ ok: false, text: err?.message || 'No se pudo rotar la identidad del host.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRotateDeviceToken = async (dev) => {
+    const ok = await confirmDialog(
+      `¿Rotar el X-Remote-Operator-Token de «${dev.name}»? El token anterior y sus sesiones activas dejarán de funcionar al instante.`,
+      { title: 'Rotar token de operador Full Access', confirmLabel: 'Rotar token', danger: true },
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await rotateDeviceOperatorToken(dev.device_id);
+      setRotatedOpToken({ deviceName: dev.name, token: res?.remote_operator_token || '' });
+      setFeedback({ ok: true, text: `Token de operador de «${dev.name}» rotado correctamente.` });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ ok: false, text: err?.message || 'No se pudo rotar el token del dispositivo.' });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -371,10 +414,81 @@ export default function RemoteAccessPanel() {
           </div>
         </div>
         <p style={{ fontSize: '12px', color: 'var(--muted)', lineHeight: 1.5, margin: 0 }}>
-          Pausar corta al instante todas las conexiones remotas sin afectar tus sesiones locales de escritorio y sin borrar los dispositivos emparejados.
-          Expón PRAXEON solo sobre TLS mediante VPN/túnel (Tailscale Serve, WireGuard o Cloudflare Tunnel) con <code>PRAXEON_REQUIRE_TLS=1</code>.
+          Pausar corta al instante todas las conexiones remotas (VPN y relay E2E) sin afectar tus sesiones locales de escritorio y sin borrar los dispositivos emparejados.
+          {status?.relay?.configured ? (
+            <>
+              {' '}Relay E2E: <strong style={{ color: status.relay.connected ? 'var(--ok)' : 'var(--muted)' }}>
+                {status.relay.connected ? 'Conectado' : 'Reconectando'}
+              </strong> ({status.relay.active_e2e_sessions || 0} sesión(es) E2E).
+            </>
+          ) : null}
         </p>
+
+        {status?.host_pub_fp && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line)' }}>
+            <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+              Huella E2E del host (SHA-256 P-256):{' '}
+              <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)' }}>
+                {String(status.host_pub_fp).slice(0, 24)}…
+              </code>
+            </div>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button type="button" className="btn btn-secondary" onClick={() => copyValue('fp', status.host_pub_fp)}>
+                {copiedField === 'fp' ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedField === 'fp' ? 'Copiada' : 'Copiar huella'}</span>
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={handleRotateHostIdentity} disabled={busy}>
+                <KeyRound size={12} />
+                <span>Rotar identidad</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Alertas ante anomalías detectadas en auditoría remota (AR-12) */}
+      {(auditSummary?.anomalies || []).length > 0 && (
+        <div
+          role="alert"
+          style={{
+            ...cardStyle,
+            borderColor: auditSummary.anomalies.some((a) => a.severity === 'high') ? 'var(--bad)' : 'var(--accent)',
+            gap: '8px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13px', color: auditSummary.anomalies.some((a) => a.severity === 'high') ? 'var(--bad)' : 'var(--accent)' }}>
+            <ShieldAlert size={15} />
+            <span>Alertas de seguridad remota</span>
+          </div>
+          {auditSummary.anomalies.map((a) => (
+            <div key={a.code} style={{ fontSize: '12.5px', color: 'var(--text)' }}>
+              • {a.message}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {rotatedOpToken && (
+        <div role="status" style={{ ...cardStyle, borderColor: 'var(--bad)', gap: '10px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: '13px', color: 'var(--bad)' }}>
+              Nuevo X-Remote-Operator-Token para «{rotatedOpToken.deviceName}» (se muestra una sola vez)
+            </strong>
+            <button type="button" className="btn-icon" onClick={() => setRotatedOpToken(null)} aria-label="Cerrar aviso">
+              <X size={14} />
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <code style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: '12px', overflowWrap: 'anywhere', userSelect: 'text' }}>
+              {rotatedOpToken.token}
+            </code>
+            <button type="button" className="btn btn-secondary" onClick={() => copyValue('rot-op', rotatedOpToken.token)}>
+              {copiedField === 'rot-op' ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copiedField === 'rot-op' ? 'Copiado' : 'Copiar'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 2. Generador de QR y código manual de emparejamiento */}
       <div style={cardStyle}>
@@ -660,9 +774,16 @@ export default function RemoteAccessPanel() {
                   </div>
 
                   {!revoked && (
-                    <button type="button" className="btn btn-danger" onClick={() => handleRevokeOne(dev)} disabled={busy}>
-                      Revocar
-                    </button>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      {dev.scope === 'total' && (
+                        <button type="button" className="btn btn-secondary" onClick={() => handleRotateDeviceToken(dev)} disabled={busy}>
+                          <KeyRound size={12} /> Rotar token
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-danger" onClick={() => handleRevokeOne(dev)} disabled={busy}>
+                        Revocar
+                      </button>
+                    </div>
                   )}
                 </div>
               );
@@ -671,33 +792,83 @@ export default function RemoteAccessPanel() {
         )}
       </div>
 
-      {/* 4. Auditoría remota reciente */}
-      <details
-        style={cardStyle}
-        onToggle={(e) => {
-          if (e.currentTarget.open && !auditLoaded) loadAudit();
-        }}
-      >
-        <summary style={{ cursor: 'pointer', listStyle: 'none', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontWeight: 600, fontSize: '13px' }}>
-          <span>Registro de auditoría remota reciente</span>
-          <span style={{ fontSize: '12px', color: 'var(--muted)', fontWeight: 400 }}>Ver eventos</span>
-        </summary>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '8px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-              Solo metadatos (sin tokens ni contenido de prompts).
-            </span>
-            <button type="button" className="btn btn-secondary" onClick={loadAudit} disabled={auditLoading}>
-              <RefreshCw size={12} /> Actualizar
-            </button>
+      {/* 4. Visor de auditoría remota con filtros y contadores (AR-12) */}
+      <div style={cardStyle}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div>
+            <strong style={{ fontSize: '13px' }}>Visor de auditoría remota</strong>
+            <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+              Metadatos en <code>remote_audit.jsonl</code> (cero secretos, cero contenido de prompts).
+            </div>
           </div>
-          {auditLoading && auditEntries.length === 0 ? (
-            <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Cargando auditoría…</div>
-          ) : auditEntries.length === 0 ? (
-            <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Sin actividad remota registrada.</div>
-          ) : (
+          <button type="button" className="btn btn-secondary" onClick={loadAudit} disabled={auditLoading}>
+            <RefreshCw size={12} /> Actualizar
+          </button>
+        </div>
+
+        {auditSummary && (
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            <span className="badge">Total: {auditSummary.total}</span>
+            <span className="badge" style={{ color: 'var(--ok)' }}>Permitidas: {auditSummary.allowed}</span>
+            <span className="badge" style={{ color: auditSummary.denied > 0 ? 'var(--bad)' : 'var(--muted)' }}>Denegadas: {auditSummary.denied}</span>
+            <span className="badge" style={{ color: auditSummary.rate_limited > 0 ? 'var(--bad)' : 'var(--muted)' }}>Rate-limit: {auditSummary.rate_limited}</span>
+            <span className="badge" style={{ color: auditSummary.full_access > 0 ? 'var(--accent)' : 'var(--muted)' }}>Full Access: {auditSummary.full_access}</span>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          {[
+            { id: 'all', label: 'Todos' },
+            { id: 'denied', label: 'Denegados' },
+            { id: 'rate_limited', label: 'Rate-limit' },
+            { id: 'full_access', label: 'Full Access' },
+          ].map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              className="btn"
+              onClick={() => setAuditFilter(f.id)}
+              style={{
+                padding: '4px 10px',
+                fontSize: '12px',
+                borderColor: auditFilter === f.id ? 'var(--accent)' : 'var(--line)',
+                color: auditFilter === f.id ? 'var(--text)' : 'var(--muted)',
+              }}
+            >
+              {f.label}
+            </button>
+          ))}
+          <input
+            type="search"
+            value={auditQuery}
+            onChange={(e) => setAuditQuery(e.target.value)}
+            placeholder="Filtrar por dispositivo o ruta…"
+            style={{ ...inputStyle, flex: '1 1 180px', padding: '5px 10px' }}
+          />
+        </div>
+
+        {(() => {
+          const rawList = auditSummary?.entries || [];
+          const q = auditQuery.trim().toLowerCase();
+          const filtered = rawList.filter((ev) => {
+            if (auditFilter === 'denied' && ev.outcome !== 'denied' && ev.status !== 401 && ev.status !== 403) return false;
+            if (auditFilter === 'rate_limited' && ev.outcome !== 'rate_limited' && ev.status !== 429) return false;
+            if (auditFilter === 'full_access' && String(ev.execution_mode || '').toLowerCase() !== 'full_access') return false;
+            if (q) {
+              const hay = `${ev.device_id || ''} ${ev.device_name || ''} ${ev.path || ''} ${ev.scope || ''}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+          if (auditLoading && rawList.length === 0) {
+            return <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Cargando auditoría…</div>;
+          }
+          if (filtered.length === 0) {
+            return <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Sin eventos que coincidan con el filtro actual.</div>;
+          }
+          return (
             <div style={{ maxHeight: '260px', overflowY: 'auto', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}>
-              {auditEntries.map((ev, i) => (
+              {filtered.slice(0, 100).map((ev, i) => (
                 <div
                   key={`${ev.ts || i}-${i}`}
                   style={{
@@ -708,17 +879,18 @@ export default function RemoteAccessPanel() {
                     flexWrap: 'wrap',
                   }}
                 >
-                  <span style={{ color: 'var(--muted)' }}>{formatEpoch(ev.ts)}</span>
+                  <span style={{ color: 'var(--muted)' }}>{typeof ev.ts === 'string' ? ev.ts.slice(0, 19).replace('T', ' ') : formatEpoch(ev.ts)}</span>
                   <span style={{ color: ev.status >= 400 ? 'var(--bad)' : 'var(--ok)' }}>{ev.status ?? ev.outcome}</span>
                   <span>{ev.method || 'WS'} {ev.path}</span>
-                  {ev.device_id && <span style={{ color: 'var(--muted)' }}>{String(ev.device_id).slice(0, 12)}</span>}
+                  {ev.device_name && <span style={{ color: 'var(--text)' }}>{ev.device_name}</span>}
                   {ev.scope && <span style={{ color: 'var(--accent)' }}>{ev.scope}</span>}
+                  {ev.execution_mode === 'full_access' && <span style={{ color: 'var(--bad)' }}>Full Access</span>}
                 </div>
               ))}
             </div>
-          )}
-        </div>
-      </details>
+          );
+        })()}
+      </div>
     </div>
   );
 }
