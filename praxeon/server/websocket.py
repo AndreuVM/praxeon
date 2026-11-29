@@ -14,15 +14,23 @@ import json
 import logging
 from typing import Any
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 import os
 import secrets
 from starlette.status import WS_1008_POLICY_VIOLATION
 from praxeon.domain.events import RuntimeEvent
-from praxeon.server.auth_deps import effective_client_host, is_auth_required, verify_api_key
-from praxeon.server.dependencies import get_runtime_service
+from praxeon.server.auth_deps import (
+    REMOTE_PAUSED_DETAIL,
+    effective_client_host,
+    get_injected_remote_context,
+    get_remote_context,
+    is_auth_required,
+    verify_api_key,
+)
+from praxeon.server.dependencies import RuntimeApplicationService, get_runtime_service
 from praxeon.server.services.auth_service import AuthService, Permission, constant_time_equals
+from praxeon.server.services.remote_devices import is_remote_jwt
 
 logger = logging.getLogger("praxeon.server.websocket")
 ws_router = APIRouter()
@@ -57,18 +65,27 @@ async def send_ws_json(websocket: WebSocket, data: Any) -> None:
 
 
 class WebSocketConnectionManager:
-    """Administrador concurrente de conexiones WebSocket agrupadas por sesión."""
+    """Administrador concurrente de conexiones WebSocket agrupadas por sesión y dispositivo remoto."""
 
     def __init__(self) -> None:
         self._active_connections: dict[str, set[WebSocket]] = {}
+        self._ws_meta: dict[WebSocket, tuple[str, str | None, bool]] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, session_id: str, websocket: WebSocket) -> None:
+    async def connect(
+        self,
+        session_id: str,
+        websocket: WebSocket,
+        *,
+        device_id: str | None = None,
+        is_remote: bool = False,
+    ) -> None:
         await websocket.accept()
         async with self._lock:
             if session_id not in self._active_connections:
                 self._active_connections[session_id] = set()
             self._active_connections[session_id].add(websocket)
+            self._ws_meta[websocket] = (session_id, device_id, bool(is_remote or device_id is not None))
 
     async def disconnect(self, session_id: str, websocket: WebSocket) -> None:
         async with self._lock:
@@ -76,6 +93,49 @@ class WebSocketConnectionManager:
                 self._active_connections[session_id].discard(websocket)
                 if not self._active_connections[session_id]:
                     del self._active_connections[session_id]
+            self._ws_meta.pop(websocket, None)
+
+    def active_remote_count(self) -> int:
+        """Número de conexiones WebSocket remotas activas en este momento."""
+        return sum(1 for _, _, remote in self._ws_meta.values() if remote)
+
+    async def disconnect_device(self, device_id: str, reason: str = "Dispositivo revocado.") -> int:
+        """Cierra de inmediato todas las conexiones WebSocket activas de un dispositivo remoto."""
+        targets: list[WebSocket] = []
+        async with self._lock:
+            for ws, (sid, dev_id, _remote) in list(self._ws_meta.items()):
+                if dev_id == device_id:
+                    targets.append(ws)
+                    self._ws_meta.pop(ws, None)
+                    if sid in self._active_connections:
+                        self._active_connections[sid].discard(ws)
+                        if not self._active_connections[sid]:
+                            del self._active_connections[sid]
+        for ws in targets:
+            try:
+                await ws.close(code=WS_1008_POLICY_VIOLATION, reason=reason)
+            except Exception:  # noqa: BLE001 - cierre best-effort de un socket que puede haberse cerrado ya
+                logger.debug("Error cerrando WebSocket de dispositivo %s", device_id, exc_info=True)
+        return len(targets)
+
+    async def disconnect_all_remote(self, reason: str = "Acceso remoto revocado o pausado.") -> int:
+        """Cierra de inmediato todas las conexiones WebSocket remotas sin afectar a las locales del escritorio."""
+        targets: list[WebSocket] = []
+        async with self._lock:
+            for ws, (sid, _dev_id, remote) in list(self._ws_meta.items()):
+                if remote:
+                    targets.append(ws)
+                    self._ws_meta.pop(ws, None)
+                    if sid in self._active_connections:
+                        self._active_connections[sid].discard(ws)
+                        if not self._active_connections[sid]:
+                            del self._active_connections[sid]
+        for ws in targets:
+            try:
+                await ws.close(code=WS_1008_POLICY_VIOLATION, reason=reason)
+            except Exception:  # noqa: BLE001 - cierre best-effort de un socket que puede haberse cerrado ya
+                logger.debug("Error cerrando WebSocket remoto", exc_info=True)
+        return len(targets)
 
     async def send_to_session(self, session_id: str, message: dict[str, Any]) -> None:
         async with self._lock:
@@ -85,7 +145,7 @@ class WebSocketConnectionManager:
         for ws in conns:
             try:
                 await ws.send_text(text_data)
-            except Exception:
+            except Exception:  # noqa: BLE001 - frontera de red WebSocket: un cliente caído no bloquea al resto
                 logger.debug('No se pudo enviar un mensaje a un WebSocket (cliente desconectado)', exc_info=True)
 
 
@@ -127,35 +187,58 @@ def _is_origin_allowed(websocket: WebSocket) -> bool:
     return False
 
 
-# Almacenamiento concurrente de tickets efímeros de streaming (ticket -> (session_id, expires_at_timestamp))
-_ws_tickets: dict[str, tuple[str, float]] = {}
+# Almacenamiento concurrente de tickets efímeros de streaming:
+# ticket -> (session_id, expires_at_timestamp, device_id, is_remote)
+_ws_tickets: dict[str, tuple[str, float, str | None, bool]] = {}
 _ws_ticket_lock = asyncio.Lock()
 
 
-async def issue_ws_ticket(session_id: str, ttl_seconds: float = 60.0) -> str:
+async def issue_ws_ticket(
+    session_id: str,
+    ttl_seconds: float = 60.0,
+    *,
+    device_id: str | None = None,
+    is_remote: bool = False,
+) -> str:
     """Emite un ticket efímero criptográficamente seguro de un solo uso para WebSocket."""
     ticket = f"wst_{secrets.token_urlsafe(32)}"
     expires_at = datetime.now(UTC).timestamp() + ttl_seconds
     async with _ws_ticket_lock:
         now = datetime.now(UTC).timestamp()
-        expired = [t for t, (_, exp) in _ws_tickets.items() if exp < now]
+        expired = [t for t, (_, exp, _, _) in _ws_tickets.items() if exp < now]
         for t in expired:
             _ws_tickets.pop(t, None)
-        _ws_tickets[ticket] = (session_id, expires_at)
+        _ws_tickets[ticket] = (session_id, expires_at, device_id, bool(is_remote or device_id is not None))
     return ticket
+
+
+async def consume_ws_ticket_info(ticket: str, session_id: str) -> dict[str, Any] | None:
+    """Consume un ticket efímero de un solo uso y devuelve sus metadatos si es válido para la sesión."""
+    async with _ws_ticket_lock:
+        data = _ws_tickets.pop(ticket, None)
+        if not data:
+            return None
+        ticket_session, expires_at, device_id, is_remote = data
+        if ticket_session != session_id:
+            return None
+        now = datetime.now(UTC).timestamp()
+        if now > expires_at:
+            return None
+        return {"session_id": ticket_session, "device_id": device_id, "is_remote": is_remote}
 
 
 async def consume_ws_ticket(ticket: str, session_id: str) -> bool:
     """Consume un ticket efímero de un solo uso. Retorna True si es válido para la sesión y no ha expirado."""
-    async with _ws_ticket_lock:
-        data = _ws_tickets.pop(ticket, None)
-        if not data:
-            return False
-        ticket_session, expires_at = data
-        if ticket_session != session_id:
-            return False
-        now = datetime.now(UTC).timestamp()
-        return now <= expires_at
+    return (await consume_ws_ticket_info(ticket, session_id)) is not None
+
+
+def _runtime_service_for_ws(websocket: WebSocket) -> RuntimeApplicationService:
+    app = getattr(websocket, "app", None)
+    state = getattr(app, "state", None)
+    svc = getattr(state, "service", None)
+    if isinstance(svc, RuntimeApplicationService):
+        return svc
+    return get_runtime_service()
 
 
 def is_remote_client(client_host: str | None) -> bool:
@@ -165,6 +248,7 @@ def is_remote_client(client_host: str | None) -> bool:
 @ws_router.post("/v1/sessions/{session_id}/ws-ticket", response_model=None)
 @ws_router.post("/v1/auth/ws-ticket", response_model=None)
 async def create_ws_ticket(
+    request: Request,
     session_id: str | None = None,
     payload: dict[str, Any] | None = None,
     api_key: str | None = Depends(verify_api_key),
@@ -173,7 +257,14 @@ async def create_ws_ticket(
     target_session = session_id or (payload.get("session_id") if payload else None)
     if not target_session:
         raise HTTPException(status_code=400, detail="Se requiere 'session_id' para emitir un ticket de streaming.")
-    ticket = await issue_ws_ticket(target_session, ttl_seconds=60.0)
+    remote_ctx = get_remote_context(request)
+    is_remote = remote_ctx is not None or is_remote_client(effective_client_host(request))
+    ticket = await issue_ws_ticket(
+        target_session,
+        ttl_seconds=60.0,
+        device_id=remote_ctx.device_id if remote_ctx else None,
+        is_remote=is_remote,
+    )
     return {
         "ticket": ticket,
         "session_id": target_session,
@@ -200,58 +291,121 @@ async def websocket_session_stream(
         await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Origin no permitido.")
         return
 
-    # 1. Verificación de autenticación de WebSocket
+    service = _runtime_service_for_ws(websocket)
+    remote_devices = service.get_remote_device_service()
+    ws_device_id: str | None = None
+    ws_is_remote = False
+
+    # 1. Verificación de autenticación de WebSocket (incluye ASGI remoto inyectado y dispositivos emparejados)
+    injected = get_injected_remote_context(websocket)
     app_profile = getattr(websocket.app.state, "security_profile", None) if (hasattr(websocket, "app") and hasattr(websocket.app, "state")) else None
     client_host = effective_client_host(websocket)
-    if is_auth_required(profile=app_profile, client_host=client_host):
-        expected_key = os.environ.get("PRAXEON_API_KEY")
-        if not expected_key:
-            logger.error("Fallo de seguridad evitado en WS: Autenticación requerida pero no hay PRAXEON_API_KEY configurada.")
-            await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Servidor sin clave configurada.")
-            return
+    req_ticket = ticket or websocket.query_params.get("ticket")
+    raw_hdr = websocket.headers.get("x-api-key") or websocket.headers.get("authorization")
+    hdr_token: str | None = None
+    if raw_hdr:
+        hdr_token = raw_hdr[7:].strip() if raw_hdr.startswith("Bearer ") else raw_hdr.strip()
+    cookie_tok = websocket.cookies.get(AuthService.COOKIE_ACCESS_NAME)
+    has_remote_credential = bool(
+        (hdr_token and hdr_token.count(".") == 2 and is_remote_jwt(hdr_token))
+        or (cookie_tok and cookie_tok.count(".") == 2 and is_remote_jwt(cookie_tok))
+        or req_ticket
+    )
 
+    if injected is not None:
+        if remote_devices.is_paused:
+            await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=REMOTE_PAUSED_DETAIL)
+            return
+        try:
+            active_ctx = remote_devices.verify_active_context(injected)
+        except ValueError:
+            await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Dispositivo remoto revocado o invalido.")
+            return
+        ws_device_id = active_ctx.device_id
+        ws_is_remote = True
+    elif is_auth_required(profile=app_profile, client_host=client_host) or has_remote_credential:
+        expected_key = os.environ.get("PRAXEON_API_KEY")
         is_authenticated = False
 
         # A. Ticket efímero de un solo uso (Previene fuga de clave maestra en URLs/logs)
-        req_ticket = ticket or websocket.query_params.get("ticket")
-        if req_ticket and await consume_ws_ticket(req_ticket, session_id):
-            is_authenticated = True
+        if req_ticket:
+            ticket_info = await consume_ws_ticket_info(req_ticket, session_id)
+            if ticket_info is not None:
+                t_dev_id = ticket_info.get("device_id")
+                t_remote = bool(ticket_info.get("is_remote"))
+                if t_dev_id:
+                    if remote_devices.is_paused:
+                        await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=REMOTE_PAUSED_DETAIL)
+                        return
+                    dev = remote_devices.get_device(str(t_dev_id))
+                    if dev is None or not dev.get("active"):
+                        await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Dispositivo remoto revocado.")
+                        return
+                    ws_device_id = str(t_dev_id)
+                    ws_is_remote = True
+                    is_authenticated = True
+                else:
+                    ws_is_remote = t_remote or is_remote_client(client_host)
+                    is_authenticated = True
 
-        # B. Token clásico en query param o cabecera (Compatibilidad)
+        # B. Token en cabecera o (solo local directo) query param
         if not is_authenticated:
-            # La clave maestra en la URL acaba en logs/historial: solo se admite desde un cliente local directo.
             query_token = token or websocket.query_params.get("token")
             auth_token = query_token if client_host != "proxied" and not is_remote_client(client_host) else None
             if not auth_token:
-                auth_hdr = websocket.headers.get("x-api-key") or websocket.headers.get("authorization")
-                if auth_hdr:
-                    if auth_hdr.startswith("Bearer "):
-                        auth_token = auth_hdr[7:].strip()
-                    else:
-                        auth_token = auth_hdr.strip()
-            if auth_token and constant_time_equals(auth_token, expected_key):
+                auth_token = hdr_token
+            if auth_token and auth_token.count(".") == 2 and is_remote_jwt(auth_token):
+                try:
+                    ctx = remote_devices.authenticate_device_jwt(auth_token)
+                    if remote_devices.is_paused:
+                        await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=REMOTE_PAUSED_DETAIL)
+                        return
+                    ws_device_id = ctx.device_id
+                    ws_is_remote = True
+                    is_authenticated = True
+                except ValueError:
+                    is_authenticated = False
+            elif auth_token and expected_key and constant_time_equals(auth_token, expected_key):
+                ws_is_remote = is_remote_client(client_host)
                 is_authenticated = True
             elif auth_token and auth_token.count(".") == 2:
                 try:
-                    tenant = get_runtime_service().get_auth_service().authenticate_jwt(auth_token)
+                    tenant = service.get_auth_service().authenticate_jwt(auth_token)
                     is_authenticated = tenant.has_permission(Permission.SESSION_READ)
+                    ws_is_remote = is_remote_client(client_host)
                 except ValueError:
                     is_authenticated = False
-        if not is_authenticated:
-            cookie_tok = websocket.cookies.get(AuthService.COOKIE_ACCESS_NAME)
-            if cookie_tok:
+
+        # C. Cookie HttpOnly (dispositivo remoto o local)
+        if not is_authenticated and cookie_tok:
+            if cookie_tok.count(".") == 2 and is_remote_jwt(cookie_tok):
                 try:
-                    tenant = get_runtime_service().get_auth_service().authenticate_jwt(cookie_tok)
+                    ctx = remote_devices.authenticate_device_jwt(cookie_tok)
+                    if remote_devices.is_paused:
+                        await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=REMOTE_PAUSED_DETAIL)
+                        return
+                    ws_device_id = ctx.device_id
+                    ws_is_remote = True
+                    is_authenticated = True
+                except ValueError:
+                    is_authenticated = False
+            else:
+                try:
+                    tenant = service.get_auth_service().authenticate_jwt(cookie_tok)
                     is_authenticated = tenant.has_permission(Permission.SESSION_READ)
+                    ws_is_remote = is_remote_client(client_host)
                 except ValueError:
                     is_authenticated = False
 
         if not is_authenticated:
+            if not expected_key and not req_ticket and not has_remote_credential:
+                logger.error("Fallo de seguridad evitado en WS: Autenticación requerida pero no hay PRAXEON_API_KEY configurada.")
+                await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Servidor sin clave configurada.")
+                return
             await websocket.close(code=WS_1008_POLICY_VIOLATION, reason="Autenticacion requerida o token invalido.")
             return
 
-    service = get_runtime_service()
-    await ws_manager.connect(session_id, websocket)
+    await ws_manager.connect(session_id, websocket, device_id=ws_device_id, is_remote=ws_is_remote)
 
 
     queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1000)
@@ -307,7 +461,7 @@ async def websocket_session_stream(
                                 })
                     elif action == "ping":
                         await send_ws_json(websocket, {"action": "pong"})
-                except (WebSocketDisconnect, asyncio.CancelledError):
+                except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError):
                     break
                 except Exception as ex:  # noqa: BLE001 - un mensaje entrante malformado no debe cerrar la conexión
                     logger.debug("Error procesando mensaje entrante WebSocket: %s", ex)
@@ -327,7 +481,7 @@ async def websocket_session_stream(
                             "action": "event",
                             "data": event.to_dict(),
                         })
-                except (WebSocketDisconnect, asyncio.CancelledError):
+                except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError):
                     queue.task_done()
                     break
                 except Exception as ex:

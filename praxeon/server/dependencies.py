@@ -50,6 +50,7 @@ from praxeon.server.services import (
     DecisionService,
     ExecutionService,
     MissionService,
+    RemoteDeviceService,
     SessionService,
     WorkflowService,
     generate_goal_tailored_steps,
@@ -157,6 +158,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
 
         # Servicios de dominio
         self.auth_service = c.auth_service
+        self.remote_devices = c.remote_devices
         self.session_service = c.session_service
         self.agent_service = c.agent_service
         self.workflow_service = c.workflow_service
@@ -288,6 +290,10 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
     def get_auth_service(self) -> AuthService:
         """Retorna el servicio de autenticación y tickets."""
         return self.auth_service
+
+    def get_remote_device_service(self) -> RemoteDeviceService:
+        """Retorna el servicio persistente de dispositivos remotos y emparejamiento."""
+        return self.remote_devices
 
     def get_session_service(self) -> SessionService:
         """Retorna el servicio de sesiones y checkpoints."""
@@ -788,7 +794,7 @@ def get_agent_service() -> AgentService:
 
 # Autenticación y perfil de seguridad: viven en praxeon.server.auth_deps (auditoría A-03). Se resuelven bajo demanda para
 # no crear una importación circular (auth_deps necesita get_runtime_service, definido arriba).
-_MOVED_TO_AUTH_DEPS = frozenset(['PROXY_HEADERS', 'Permission', 'ROLE_PERMISSIONS', 'Role', 'TenantContext', 'constant_time_equals', 'effective_client_host', 'enforce_cookie_csrf', 'get_active_security_profile', 'get_auth_service', 'get_current_tenant', 'is_auth_required', 'require_permission', 'require_route_permission', 'set_active_security_profile', 'verify_api_key'])  # incluye lo que antes se exponía de rebote
+_MOVED_TO_AUTH_DEPS = frozenset(['PROXY_HEADERS', 'Permission', 'ROLE_PERMISSIONS', 'Role', 'TenantContext', 'constant_time_equals', 'effective_client_host', 'enforce_cookie_csrf', 'get_active_security_profile', 'get_auth_service', 'get_current_tenant', 'get_remote_context', 'get_remote_device_service', 'is_auth_required', 'is_local_request', 'require_local_operator', 'require_permission', 'require_route_permission', 'set_active_security_profile', 'verify_api_key'])  # incluye lo que antes se exponía de rebote
 
 
 def __getattr__(name: str) -> Any:

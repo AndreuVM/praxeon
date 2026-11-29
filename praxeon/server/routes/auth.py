@@ -184,13 +184,21 @@ def logout(
 def get_me(
     tenant: TenantContext = Depends(get_current_tenant),
 ) -> dict[str, Any]:
-    """Devuelve la información de identidad del tenant actual y sus permisos RBAC."""
+    """Devuelve la información de identidad del tenant actual, sus permisos RBAC y alcance remoto si aplica."""
+    is_remote = bool(tenant.metadata.get("remote") is True)
+    data: dict[str, Any] = {
+        "tenant_id": tenant.tenant_id,
+        "user_id": tenant.user_id,
+        "role": tenant.role.value,
+        "permissions": [p.value for p in tenant.permissions],
+        "remote": is_remote,
+    }
+    if is_remote:
+        data["device_id"] = tenant.metadata.get("device_id")
+        data["device_name"] = tenant.metadata.get("device_name")
+        data["remote_scope"] = tenant.metadata.get("remote_scope")
+        data["transport"] = tenant.metadata.get("transport")
     return {
         "status": "success",
-        "data": {
-            "tenant_id": tenant.tenant_id,
-            "user_id": tenant.user_id,
-            "role": tenant.role.value,
-            "permissions": [p.value for p in tenant.permissions],
-        },
+        "data": data,
     }

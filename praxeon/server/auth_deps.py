@@ -22,11 +22,19 @@ from praxeon.server.services.auth_service import (
     TenantContext,
     constant_time_equals,
 )
+from praxeon.server.services.remote_devices import (
+    REMOTE_SCOPE_KEY,
+    RemoteDeviceContext,
+    RemoteDeviceService,
+    is_remote_jwt,
+)
 
 logger = logging.getLogger("praxeon.server.dependencies")
 
 # Mensaje único para cualquier credencial rechazada: no revela si falló la clave, la firma, la caducidad o la revocación
 INVALID_CREDENTIALS = "Credenciales inválidas o caducadas."
+REMOTE_PAUSED_DETAIL = "Acceso remoto pausado desde el escritorio."
+LOCAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testclient"})
 
 
 def set_active_security_profile(profile: str | None) -> None:
@@ -68,14 +76,58 @@ def _warn_dev_auth_once(request: Request | None) -> None:
 PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
 
 
+def get_injected_remote_context(conn: Any) -> RemoteDeviceContext | None:
+    """Devuelve el `RemoteDeviceContext` inyectado en `scope['praxeon.remote']` por el conector ASGI en proceso."""
+    if conn is None:
+        return None
+    scope = getattr(conn, "scope", None)
+    if not isinstance(scope, dict):
+        return None
+    ctx = scope.get(REMOTE_SCOPE_KEY)
+    return ctx if isinstance(ctx, RemoteDeviceContext) else None
+
+
 def effective_client_host(conn: Any) -> str | None:
-    """Host del cliente para decidir si es local. Si la conexión llega con cabeceras de proxy inverso,
-    el peer TCP (casi siempre loopback) no es el cliente real: se trata como externo ("proxied")."""
+    """Host del cliente para decidir si es local.
+
+    Prioridad fail-closed:
+    1. Si el conector en proceso inyectó `scope['praxeon.remote']`, SIEMPRE se trata como externo aunque el socket sea loopback (T2).
+    2. Si llegan cabeceras de proxy inverso, el peer TCP no es el cliente real: se trata como externo ("proxied").
+    3. En caso contrario, el host del peer TCP.
+    """
+    injected = get_injected_remote_context(conn)
+    if injected is not None:
+        return f"remote:{injected.transport}"
     headers = getattr(conn, "headers", None)
     if headers is not None and any(headers.get(h) for h in PROXY_HEADERS):
         return "proxied"
     client = getattr(conn, "client", None)
     return client.host if client else None
+
+
+def is_local_request(conn: Any) -> bool:
+    """True únicamente para peticiones locales directas sin contexto de dispositivo remoto ni proxy inverso."""
+    if conn is None:
+        return False
+    if get_injected_remote_context(conn) is not None:
+        return False
+    state = getattr(conn, "state", None)
+    if state is not None and getattr(state, "remote_context", None) is not None:
+        return False
+    host = effective_client_host(conn)
+    return bool(host and host.lower() in LOCAL_LOOPBACK_HOSTS)
+
+
+def get_remote_context(conn: Any) -> RemoteDeviceContext | None:
+    """Contexto de dispositivo remoto asociado a la petición o WebSocket actual, si procede."""
+    if conn is None:
+        return None
+    state = getattr(conn, "state", None)
+    if state is not None:
+        ctx = getattr(state, "remote_context", None)
+        if isinstance(ctx, RemoteDeviceContext):
+            return ctx
+    return get_injected_remote_context(conn)
 
 
 def enforce_cookie_csrf(request: Any, token_from_cookie: bool) -> None:
@@ -126,14 +178,66 @@ def get_auth_service(runtime: RuntimeApplicationService = Depends(get_runtime_se
     return runtime.get_auth_service()
 
 
+def get_remote_device_service(runtime: RuntimeApplicationService = Depends(get_runtime_service)) -> RemoteDeviceService:
+    """Dependency para inyectar la instancia de RemoteDeviceService del runtime."""
+    return runtime.get_remote_device_service()
+
+
+def _tenant_from_remote_context(ctx: RemoteDeviceContext) -> TenantContext:
+    """Construye un `TenantContext` estrictamente acotado al alcance del dispositivo remoto (nunca ADMIN)."""
+    return TenantContext(
+        tenant_id="remote_device",
+        user_id=f"device:{ctx.device_id}",
+        role=ctx.scope.rbac_role(),
+        permissions=ctx.scope.permissions(),
+        metadata={
+            "remote": True,
+            "device_id": ctx.device_id,
+            "device_name": ctx.device_name,
+            "remote_scope": ctx.scope.value,
+            "transport": ctx.transport,
+            "remote_context": ctx,
+            **({"jti": ctx.jti} if ctx.jti else {}),
+        },
+    )
+
+
 def get_current_tenant(
     request: Request = None,  # type: ignore[assignment]  # FastAPI lo inyecta por su clase: `Request | None` no es válido
     x_api_key: str | None = Header(None, alias="X-API-Key"),
     authorization: str | None = Header(None, alias="Authorization"),
     praxeon_access_token: str | None = Cookie(None, alias=AuthService.COOKIE_ACCESS_NAME),
     auth_service: AuthService = Depends(get_auth_service),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> TenantContext:
-    """Dependency que autentica e inyecta el TenantContext con RBAC desde JWT, Cookie o API Key."""
+    """Dependency que autentica e inyecta el TenantContext con RBAC desde ASGI remoto, JWT, Cookie o API Key."""
+    remote_svc = (
+        remote_devices
+        if isinstance(remote_devices, RemoteDeviceService)
+        else get_runtime_service().get_remote_device_service()
+    )
+
+    # 0. Identidad remota inyectada por el conector ASGI en proceso (scope["praxeon.remote"]): nunca hereda loopback
+    injected = get_injected_remote_context(request)
+    if injected is not None:
+        if remote_svc.is_paused:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=REMOTE_PAUSED_DETAIL,
+            )
+        try:
+            active_ctx = remote_svc.verify_active_context(injected)
+        except ValueError as e:
+            logger.info("Contexto remoto ASGI rechazado: %s", e)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=INVALID_CREDENTIALS,
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from e
+        if request is not None:
+            request.state.remote_context = active_ctx
+        return _tenant_from_remote_context(active_ctx)
+
     app_profile = getattr(request.app.state, "security_profile", None) if (request and hasattr(request, "app") and hasattr(request.app, "state")) else None
     client_host = effective_client_host(request) if request else None
     required = is_auth_required(profile=app_profile, client_host=client_host)
@@ -173,6 +277,24 @@ def get_current_tenant(
 
     # Si parece un JWT (3 segmentos)
     if token.count(".") == 2:
+        if is_remote_jwt(token):
+            try:
+                ctx = remote_svc.authenticate_device_jwt(token)
+            except ValueError as e:
+                logger.info("JWT de dispositivo remoto rechazado: %s", e)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=INVALID_CREDENTIALS,
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from e
+            if remote_svc.is_paused:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=REMOTE_PAUSED_DETAIL,
+                )
+            if request is not None:
+                request.state.remote_context = ctx
+            return _tenant_from_remote_context(ctx)
         try:
             return service.authenticate_jwt(token)
         except ValueError as e:
@@ -199,6 +321,23 @@ def get_current_tenant(
         detail=INVALID_CREDENTIALS,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def require_local_operator(
+    request: Request,
+    tenant: TenantContext = Depends(get_current_tenant),
+) -> TenantContext:
+    """Exige que la petición provenga del escritorio local (loopback sin proxy ni dispositivo remoto)."""
+    if (
+        not is_local_request(request)
+        or tenant.metadata.get("remote") is True
+        or not tenant.has_permission(Permission.ADMIN_SETTINGS)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Esta operación solo está permitida desde el escritorio local.",
+        )
+    return tenant
 
 
 def require_permission(permission: Permission) -> Callable[..., TenantContext]:
@@ -235,8 +374,33 @@ def verify_api_key(
     authorization: str | None = Header(None, alias="Authorization"),
     praxeon_access_token: str | None = Cookie(None, alias=AuthService.COOKIE_ACCESS_NAME),
     auth_service: AuthService = Depends(get_auth_service),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> str | None:
-    """Dependency de FastAPI para validar la presencia y autenticidad de API Key o JWT (compatibilidad retroactiva)."""
+    """Dependency de FastAPI para validar la presencia y autenticidad de API Key, JWT local o dispositivo remoto."""
+    remote_svc = (
+        remote_devices
+        if isinstance(remote_devices, RemoteDeviceService)
+        else get_runtime_service().get_remote_device_service()
+    )
+
+    injected = get_injected_remote_context(request)
+    if injected is not None:
+        if remote_svc.is_paused:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=REMOTE_PAUSED_DETAIL,
+            )
+        try:
+            active_ctx = remote_svc.verify_active_context(injected)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=INVALID_CREDENTIALS,
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from e
+        if request is not None:
+            request.state.remote_context = active_ctx
+        return f"remote:{active_ctx.device_id}"
 
     app_profile = getattr(request.app.state, "security_profile", None) if (request and hasattr(request, "app") and hasattr(request.app, "state")) else None
     client_host = effective_client_host(request) if request else None
@@ -274,8 +438,25 @@ def verify_api_key(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 1. Si es un JWT válido
+    # 1. Si es un JWT válido (dispositivo remoto o local)
     if token.count(".") == 2:
+        if is_remote_jwt(token):
+            try:
+                ctx = remote_svc.authenticate_device_jwt(token)
+            except ValueError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=INVALID_CREDENTIALS,
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from e
+            if remote_svc.is_paused:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=REMOTE_PAUSED_DETAIL,
+                )
+            if request is not None:
+                request.state.remote_context = ctx
+            return token
         try:
             service.authenticate_jwt(token)
             return token

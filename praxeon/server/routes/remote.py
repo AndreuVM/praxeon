@@ -1,0 +1,310 @@
+"""Rutas REST de acceso remoto: emparejamiento físico QR, gestión de dispositivos y pausa (AR-02 · RM-002).
+
+- Las operaciones de gobierno (emparejar, listar, revocar uno o todos, pausar/reanudar) exigen `require_local_operator`
+  (solo el escritorio local; jamás accesibles desde un dispositivo remoto ni a través de proxy/relay).
+- Completar emparejamiento, rotar tokens y cerrar sesión del móvil se autentican con el secreto QR de un solo uso o el
+  token JWT del dispositivo (`iss == 'praxeon-remote'`).
+- Al revocar un dispositivo, revocar todos o pausar el acceso remoto se cierran de inmediato los WebSockets remotos activos.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field
+
+from praxeon.server.auth_deps import (
+    INVALID_CREDENTIALS,
+    REMOTE_PAUSED_DETAIL,
+    get_remote_device_service,
+    require_local_operator,
+)
+from praxeon.server.schemas.common import APIResponse
+from praxeon.server.services.auth_service import AuthService, TenantContext
+from praxeon.server.services.remote_devices import (
+    DEFAULT_PAIRING_TTL_SECONDS,
+    MAX_PAIRING_TTL_SECONDS,
+    MIN_PAIRING_TTL_SECONDS,
+    RemoteDeviceService,
+    RemoteScope,
+    RemoteTokenPair,
+)
+from praxeon.server.websocket import ws_manager
+
+router = APIRouter(prefix="/v1/remote", tags=["Remote"])
+logger = logging.getLogger("praxeon.server.routes.remote")
+
+
+class PairStartRequest(BaseModel):
+    scope: RemoteScope = Field(default=RemoteScope.VER, description="Alcance del dispositivo: ver, controlar o total")
+    device_name: str | None = Field(default=None, max_length=64, description="Nombre sugerido para el dispositivo")
+    ttl_seconds: int = Field(
+        default=DEFAULT_PAIRING_TTL_SECONDS,
+        ge=MIN_PAIRING_TTL_SECONDS,
+        le=MAX_PAIRING_TTL_SECONDS,
+        description="Vigencia del reto QR en segundos (30–300, por defecto 120)",
+    )
+    confirm_total: bool = Field(
+        default=False,
+        description="Confirmación explícita obligatoria en el escritorio cuando scope == 'total' (incluye Full Access)",
+    )
+
+
+class PairCompleteRequest(BaseModel):
+    pair_id: str | None = Field(default=None, min_length=1, max_length=128)
+    pair_secret: str | None = Field(default=None, min_length=1, max_length=256)
+    manual_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=384,
+        description="Alternativa al QR: código completo '<pair_id>.<pair_secret>'",
+    )
+    device_name: str | None = Field(default=None, max_length=64)
+
+
+class RemoteRefreshRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, description="Refresh token del dispositivo si no se usa cookie")
+
+
+class RemoteLogoutRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, description="Refresh token opcional a revocar al cerrar sesión")
+
+
+def _is_secure_request(request: Request) -> bool:
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or forwarded == "https"
+
+
+def _set_remote_cookies(response: Response, tokens: RemoteTokenPair, secure: bool) -> None:
+    response.set_cookie(
+        key=AuthService.COOKIE_ACCESS_NAME,
+        value=tokens.access_token,
+        max_age=tokens.expires_in,
+        httponly=True,
+        samesite="strict",
+        secure=secure,
+        path="/",
+    )
+    response.set_cookie(
+        key=AuthService.COOKIE_REFRESH_NAME,
+        value=tokens.refresh_token,
+        max_age=tokens.refresh_expires_in,
+        httponly=True,
+        samesite="strict",
+        secure=secure,
+        path="/",
+    )
+
+
+def _clear_remote_cookies(response: Response) -> None:
+    response.delete_cookie(key=AuthService.COOKIE_ACCESS_NAME, path="/")
+    response.delete_cookie(key=AuthService.COOKIE_REFRESH_NAME, path="/")
+
+
+@router.get("/status", response_model=APIResponse[dict[str, Any]])
+def get_remote_status(
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Estado del acceso remoto para el panel del escritorio (solo local)."""
+    active_devices = remote_devices.list_devices(include_revoked=False)
+    return APIResponse(
+        data={
+            "host_id": remote_devices.host_id,
+            "paused": remote_devices.is_paused,
+            "active_devices": len(active_devices),
+            "active_ws_connections": ws_manager.active_remote_count(),
+        }
+    )
+
+
+@router.post("/pair/start", response_model=APIResponse[dict[str, Any]], status_code=status.HTTP_201_CREATED)
+def start_pairing(
+    req: PairStartRequest,
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Genera un reto de emparejamiento físico QR/manual de un solo uso (solo escritorio local)."""
+    try:
+        challenge = remote_devices.start_pairing(
+            scope=req.scope,
+            device_name=req.device_name,
+            ttl_seconds=req.ttl_seconds,
+            confirm_total=req.confirm_total,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return APIResponse(data=challenge)
+
+
+@router.post("/pair/complete", response_model=APIResponse[dict[str, Any]])
+def complete_pairing(
+    req: PairCompleteRequest,
+    request: Request,
+    response: Response,
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Canjea un reto QR/manual válido por credenciales persistentes del dispositivo móvil."""
+    if remote_devices.is_paused:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
+
+    pair_id = (req.pair_id or "").strip()
+    pair_secret = (req.pair_secret or "").strip()
+    if (not pair_id or not pair_secret) and req.manual_code:
+        parts = req.manual_code.strip().split(".", 1)
+        if len(parts) == 2:
+            pair_id, pair_secret = parts[0].strip(), parts[1].strip()
+
+    try:
+        paired = remote_devices.complete_pairing(
+            pair_id=pair_id,
+            pair_secret=pair_secret,
+            device_name=req.device_name,
+        )
+    except ValueError as exc:
+        logger.info("Intento de emparejamiento remoto rechazado: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Código de emparejamiento inválido o caducado.",
+        ) from exc
+
+    token_pair = RemoteTokenPair(**paired["tokens"])
+    _set_remote_cookies(response, token_pair, secure=_is_secure_request(request))
+    return APIResponse(data=paired)
+
+
+@router.post("/token/refresh", response_model=APIResponse[dict[str, Any]])
+def refresh_remote_token(
+    request: Request,
+    response: Response,
+    req: RemoteRefreshRequest | None = None,
+    praxeon_refresh_token: str | None = Cookie(None, alias=AuthService.COOKIE_REFRESH_NAME),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Rota estrictamente el refresh token de un dispositivo remoto y emite un nuevo par de tokens."""
+    if remote_devices.is_paused:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
+
+    cookie_token = praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
+    token = (req.refresh_token if req and req.refresh_token else None) or cookie_token
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token remoto no proporcionado.",
+        )
+    try:
+        device, new_tokens = remote_devices.refresh_device_tokens(token)
+    except ValueError as exc:
+        _clear_remote_cookies(response)
+        logger.info("Refresh token remoto rechazado: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=INVALID_CREDENTIALS,
+        ) from exc
+
+    _set_remote_cookies(response, new_tokens, secure=_is_secure_request(request))
+    return APIResponse(data={"device": device, "tokens": new_tokens.model_dump()})
+
+
+@router.post("/logout", response_model=APIResponse[dict[str, Any]])
+def logout_remote_device(
+    response: Response,
+    req: RemoteLogoutRequest | None = None,
+    praxeon_access_token: str | None = Cookie(None, alias=AuthService.COOKIE_ACCESS_NAME),
+    praxeon_refresh_token: str | None = Cookie(None, alias=AuthService.COOKIE_REFRESH_NAME),
+    authorization: str | None = Header(None, alias="Authorization"),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Revoca los tokens activos del dispositivo móvil y limpia sus cookies."""
+    access = praxeon_access_token if isinstance(praxeon_access_token, str) else None
+    if not access and isinstance(authorization, str) and authorization.startswith("Bearer "):
+        access = authorization[7:].strip()
+    refresh = (req.refresh_token if req and req.refresh_token else None) or (
+        praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
+    )
+
+    revoked_any = False
+    if access:
+        revoked_any = remote_devices.revoke_device_token(access) or revoked_any
+    if refresh:
+        revoked_any = remote_devices.revoke_device_token(refresh) or revoked_any
+    _clear_remote_cookies(response)
+    return APIResponse(data={"logged_out": True, "revoked": revoked_any})
+
+
+@router.get("/devices", response_model=APIResponse[list[dict[str, Any]]])
+def list_remote_devices(
+    include_revoked: bool = False,
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[list[dict[str, Any]]]:
+    """Lista los dispositivos remotos emparejados (solo escritorio local)."""
+    return APIResponse(data=remote_devices.list_devices(include_revoked=include_revoked))
+
+
+@router.delete("/devices/{device_id}", response_model=APIResponse[dict[str, Any]])
+@router.post("/devices/{device_id}/revoke", response_model=APIResponse[dict[str, Any]])
+async def revoke_remote_device(
+    device_id: str,
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Revoca inmediatamente un dispositivo emparejado y cierra sus WebSockets activos (solo escritorio local)."""
+    revoked = remote_devices.revoke_device(device_id)
+    if not revoked:
+        existing = remote_devices.get_device(device_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Dispositivo remoto '{device_id}' no encontrado.",
+            )
+    disconnected = await ws_manager.disconnect_device(device_id, reason="Dispositivo revocado desde el escritorio.")
+    return APIResponse(
+        data={
+            "device_id": device_id,
+            "revoked": True,
+            "already_revoked": not revoked,
+            "disconnected_ws": disconnected,
+        }
+    )
+
+
+@router.post("/devices/revoke-all", response_model=APIResponse[dict[str, Any]])
+async def revoke_all_remote_devices(
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Revoca todos los dispositivos emparejados y corta todos los WebSockets remotos activos (solo local)."""
+    revoked_count = remote_devices.revoke_all_devices()
+    disconnected = await ws_manager.disconnect_all_remote(
+        reason="Todos los dispositivos remotos fueron revocados desde el escritorio."
+    )
+    return APIResponse(
+        data={
+            "revoked_count": revoked_count,
+            "disconnected_ws": disconnected,
+        }
+    )
+
+
+@router.post("/pause", response_model=APIResponse[dict[str, Any]])
+async def pause_remote_access(
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Interruptor «Pausar acceso remoto»: rechaza peticiones remotas y cierra WebSockets remotos sin tocar sesiones locales."""
+    remote_devices.set_paused(True)
+    disconnected = await ws_manager.disconnect_all_remote(reason=REMOTE_PAUSED_DETAIL)
+    return APIResponse(data={"paused": True, "disconnected_ws": disconnected})
+
+
+@router.post("/resume", response_model=APIResponse[dict[str, Any]])
+def resume_remote_access(
+    _local: TenantContext = Depends(require_local_operator),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Reanuda el acceso remoto previamente pausado desde el escritorio local."""
+    remote_devices.set_paused(False)
+    return APIResponse(data={"paused": False})

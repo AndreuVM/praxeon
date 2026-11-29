@@ -12,6 +12,7 @@ from praxeon.server.routes.health import router as health_router
 from praxeon.server.routes.mcp import router as mcp_router
 from praxeon.server.routes.metrics import router as metrics_router
 from praxeon.server.routes.providers import router as providers_router
+from praxeon.server.routes.remote import router as remote_router
 from praxeon.server.routes.sessions import router as sessions_router
 from praxeon.server.routes.skills import router as skills_router
 from praxeon.server.routes.web import router as web_router
@@ -20,6 +21,7 @@ from praxeon.server.routes.workspace import router as workspace_router
 
 api_router = APIRouter()
 api_router.include_router(auth_router)
+api_router.include_router(remote_router)
 api_router.include_router(sessions_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(agents_router, dependencies=[Depends(require_route_permission(P.AGENT_READ, P.AGENT_WRITE))])
 api_router.include_router(decisions_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
