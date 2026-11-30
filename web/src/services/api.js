@@ -882,6 +882,44 @@ export async function fetchProviders() {
   }
 }
 
+export async function fetchProviderModels({ provider = null, refresh = false, autoRefresh = true } = {}) {
+  try {
+    const params = new URLSearchParams();
+    if (provider) params.set('provider', provider);
+    if (refresh) params.set('refresh', 'true');
+    if (!autoRefresh) params.set('auto_refresh', 'false');
+    const qs = params.toString();
+    const res = await authFetch(`${API_BASE}/providers/models${qs ? `?${qs}` : ''}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    console.warn('Error fetching provider models catalog:', err);
+    return null;
+  }
+}
+
+export async function refreshProviderModels({ provider = null, force = true, apiKey = null, baseUrl = null } = {}) {
+  try {
+    const payload = { force: Boolean(force) };
+    if (provider) payload.provider = provider;
+    if (apiKey && String(apiKey).trim()) payload.api_key = String(apiKey).trim();
+    if (baseUrl && String(baseUrl).trim()) payload.base_url = String(baseUrl).trim();
+    const res = await authFetch(`${API_BASE}/providers/models/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `HTTP ${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    console.warn('Error refreshing provider models:', err);
+    return { error: err.message || 'No se pudieron actualizar los modelos.' };
+  }
+}
+
 // ==========================================
 // AGENTS REST API (PRAXEON 1.0)
 // ==========================================

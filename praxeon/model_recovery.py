@@ -14,8 +14,9 @@ AVAILABLE_MODELS = [
     ("ollama:qwen2.5-coder:7b", "Ollama Local (100% local, offline, sin coste ni límites de cuota)", None),
     ("ollama:llama3.2:3b", "Ollama Local Llama 3.2 (Ultraligero en CPU o GPU local)", None),
     ("openrouter:qwen/qwen-2.5-coder-32b-instruct:free", "OpenRouter Free (Tier gratuito sin tarjeta)", "OPENROUTER_API_KEY"),
-    ("gemini:gemini-3.6-flash", "Google Gemini 3.6 Flash (Sujeto a cuota Google)", "GEMINI_API_KEY"),
-    ("gemini:gemma-4-26b-a4b-it", "Google Gemma 4 (26B Compacto)", "GEMINI_API_KEY"),
+    ("gemini:gemini-3.8-flash", "Google Gemini 3.8 Flash (Rápido, sujeto a cuota Google)", "GEMINI_API_KEY"),
+    ("gemini:gemini-4-neon", "Google Gemini 4 Neon (Sujeto a cuota Google)", "GEMINI_API_KEY"),
+    ("gemini:gemma-4-31b-it", "Google Gemma 4 (31B)", "GEMINI_API_KEY"),
 ]
 
 

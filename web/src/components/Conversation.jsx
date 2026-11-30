@@ -797,6 +797,8 @@ export default function Conversation({
               <ModelPicker
                 provider={llmProvider}
                 value={customModel}
+                apiKey={apiKey}
+                baseUrl={baseUrl}
                 onChange={(model) => {
                   saveChoice(llmProvider, model);
                   updateConfig({ customModel: model });

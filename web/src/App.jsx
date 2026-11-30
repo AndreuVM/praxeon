@@ -29,6 +29,7 @@ import { approvalQueue, noticeFor } from './utils/approvals';
 import { buildCascadeDecisionModel } from './utils/cascadeConfig';
 import { rebuildChatFromSession } from './utils/chatFromEvents';
 import { downloadJsonFile } from './utils/reasoningTelemetry';
+import { ensureLiveCatalog } from './utils/modelCatalog';
 
 const SessionsView = React.lazy(() => import('./components/views/SessionsView'));
 const DecisionsView = React.lazy(() => import('./components/views/DecisionsView'));
@@ -58,6 +59,7 @@ export default function App() {
       setAuthMe(res.data);
       setPausedDetail('');
       setAuthState('authenticated');
+      ensureLiveCatalog();
       return;
     }
     if (res.status === 503) {

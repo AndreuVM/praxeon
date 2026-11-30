@@ -535,6 +535,7 @@ export default function RemoteChatTab({
               <ModelPicker
                 provider={llmProvider}
                 value={customModel}
+                canRefresh={Boolean(caps?.canControl)}
                 onChange={(model) => {
                   saveChoice(llmProvider, model);
                   updateConfig({ customModel: model });

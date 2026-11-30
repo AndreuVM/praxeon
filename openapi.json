@@ -6207,6 +6207,222 @@
         }
       }
     },
+    "/v1/providers/models": {
+      "get": {
+        "tags": [
+          "Providers"
+        ],
+        "summary": "Get Provider Models",
+        "description": "Devuelve los modelos disponibles por proveedor (en vivo, cacheados o integrados).",
+        "operationId": "get_provider_models_v1_providers_models_get",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filtrar por un proveedor concreto (ej. 'agy', 'gemini', 'ollama').",
+              "title": "Provider"
+            },
+            "description": "Filtrar por un proveedor concreto (ej. 'agy', 'gemini', 'ollama')."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Si es True, consulta en vivo antes de responder.",
+              "default": false,
+              "title": "Refresh"
+            },
+            "description": "Si es True, consulta en vivo antes de responder."
+          },
+          {
+            "name": "auto_refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Si es True y la caché expiró, dispara un refresco en segundo plano.",
+              "default": true,
+              "title": "Auto Refresh"
+            },
+            "description": "Si es True y la caché expiró, dispara un refresco en segundo plano."
+          },
+          {
+            "name": "X-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "praxeon_access_token",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Praxeon Access Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIResponse_ModelsCatalogResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/providers/models/refresh": {
+      "post": {
+        "tags": [
+          "Providers"
+        ],
+        "summary": "Refresh Provider Models",
+        "description": "Refresca en vivo el catálogo de modelos de un proveedor (o de todos) y devuelve la lista actualizada.",
+        "operationId": "refresh_provider_models_v1_providers_models_refresh_post",
+        "parameters": [
+          {
+            "name": "X-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "praxeon_access_token",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Praxeon Access Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshModelsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIResponse_ModelsCatalogResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/providers/agy/tools": {
       "get": {
         "tags": [
@@ -12490,6 +12706,28 @@
         ],
         "title": "APIResponse[ExecuteDecisionResponse]"
       },
+      "APIResponse_ModelsCatalogResponse_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "$ref": "#/components/schemas/ModelsCatalogResponse"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "APIResponse[ModelsCatalogResponse]"
+      },
       "APIResponse_ProvidersCatalogResponse_": {
         "properties": {
           "success": {
@@ -13953,6 +14191,34 @@
             "type": "string",
             "title": "Type",
             "default": "cloud"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "models_source": {
+            "type": "string",
+            "title": "Models Source",
+            "default": "static"
+          },
+          "models_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Models Updated At"
+          },
+          "auto_refresh_supported": {
+            "type": "boolean",
+            "title": "Auto Refresh Supported",
+            "default": false
           }
         },
         "type": "object",
@@ -14062,6 +14328,25 @@
         "type": "object",
         "title": "ModelConfig",
         "description": "Configuración de proveedor de razonamiento e inferencia."
+      },
+      "ModelsCatalogResponse": {
+        "properties": {
+          "providers": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderModelsInfo"
+            },
+            "type": "object",
+            "title": "Providers"
+          },
+          "refreshing": {
+            "type": "boolean",
+            "title": "Refreshing",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ModelsCatalogResponse",
+        "description": "Catálogo de modelos por proveedor con indicador de refresco en curso."
       },
       "NodeType": {
         "type": "string",
@@ -14369,6 +14654,82 @@
         "title": "ProviderEvaluationDTO",
         "description": "Evaluación emitida por un proveedor semántico (LAYA / TypeSafe)."
       },
+      "ProviderModelsInfo": {
+        "properties": {
+          "provider_id": {
+            "type": "string",
+            "title": "Provider Id"
+          },
+          "default_model": {
+            "type": "string",
+            "title": "Default Model",
+            "default": ""
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Labels"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": "static"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "auto_refresh_supported": {
+            "type": "boolean",
+            "title": "Auto Refresh Supported",
+            "default": true
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider_id"
+        ],
+        "title": "ProviderModelsInfo",
+        "description": "Catálogo vivo/cacheado de modelos de un proveedor concreto."
+      },
       "ProvidersCatalogResponse": {
         "properties": {
           "decision_providers": {
@@ -14464,6 +14825,55 @@
         },
         "type": "object",
         "title": "PushUnsubscribeRequest"
+      },
+      "RefreshModelsRequest": {
+        "properties": {
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider",
+            "description": "Proveedor concreto a refrescar (ej. 'agy', 'gemini', 'ollama'). Vacío = todos los proveedores."
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "description": "Si es True, ignora el TTL de la caché y consulta en vivo.",
+            "default": true
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key",
+            "description": "Clave efímera opcional para consultar el proveedor (nunca se guarda ni se registra en disco)."
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url",
+            "description": "URL base personalizada opcional (solo escritorio local; rechazada desde dispositivos remotos)."
+          }
+        },
+        "type": "object",
+        "title": "RefreshModelsRequest",
+        "description": "Solicitud de refresco en vivo de modelos para uno o todos los proveedores."
       },
       "RefreshRequest": {
         "properties": {

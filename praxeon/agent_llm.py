@@ -83,7 +83,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "description": "OpenAI API Oficial",
         "env_key": "OPENAI_API_KEY",
         "requires_key": True,
-        "recommended_models": ["gpt-4o-mini", "gpt-4o"],
+        "recommended_models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini"],
     },
     "anthropic": {
         "base_url": "https://api.anthropic.com",
@@ -99,7 +99,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "description": "CLI de Claude en segundo plano (usa la sesión de tu suscripción de claude.ai, sin clave de API)",
         "env_key": None,
         "requires_key": False,
-        "recommended_models": ["sonnet", "opus", "haiku"],
+        "recommended_models": ["sonnet", "opus", "fable", "haiku"],
     },
     "agy": {
         "base_url": None,
@@ -108,25 +108,36 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "env_key": None,
         "requires_key": False,
         # El primero es el predeterminado (el servidor y la interfaz usan el mismo). Orden: primero los que responden en 2-5 s por turno, luego los
-        # de más esfuerzo y las familias argon/carbon, que tardan 3-5 veces más (medido con el agy real).
+        # de más esfuerzo y las familias argon/carbon, que tardan 3-5 veces más (medido con el agy real). El catálogo vivo se actualiza con `agy models`.
         "recommended_models": [
-            "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-4-hydrogen-low", "claude-sonnet-5-5-low", "gpt-oss-120b-medium",
+            "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
+            "gemini-4-neon-medium", "gemini-4-neon-low",
+            "gemini-4-hydrogen-low", "claude-sonnet-5-5-low", "gpt-oss-120b-medium",
             "claude-sonnet-5-5-medium", "claude-opus-5-5-low", "claude-opus-5-5-medium", "gemini-4-hydrogen-medium",
-            "gemini-3.8-flash-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+            "gemini-3.8-flash-high", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+            "claude-sonnet-5-5-high", "claude-opus-5-5-high", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
             "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high",
             "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
         ],
     },
     "gemini": {
         "base_url": None,
-        "default_model": "gemini-3.6-flash",
+        "default_model": "gemini-3.8-flash",
         "description": "Google GenAI / Gemini",
         "env_key": "GEMINI_API_KEY",
         "requires_key": True,
         "recommended_models": [
+            "gemini-3.8-flash",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.7-flash",
             "gemini-3.6-flash",
-            "gemma-4-26b-a4b-it",
             "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
         ],
     },
 }
@@ -1677,7 +1688,7 @@ class AgyCLILLM(ClaudeCLILLM):
 class GeminiLLM(BaseAgentLLM):
     """Cliente para la API de Google GenAI / Gemini."""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.6-flash", reasoning_level: str | None = None) -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.8-flash", reasoning_level: str | None = None) -> None:
         self._api_key = api_key
         self._model = model
         self._reasoning_level = normalize_reasoning_level(reasoning_level)

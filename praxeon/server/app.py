@@ -99,6 +99,9 @@ def create_app(
                 fastapi_app.state.mobile_push_notifier = mobile_push
             except ImportError:
                 logger.debug("Web Push móvil desactivado: falta la dependencia opcional 'cryptography'.")
+        if svc is not None and getattr(svc, "model_catalog", None) is not None:
+            if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PRAXEON_DISABLE_MODEL_AUTOREFRESH", "").strip() not in ("1", "true", "yes"):
+                svc.model_catalog.refresh_all_async(force=False)
         try:
             yield
         finally:

@@ -495,6 +495,7 @@ export default function SettingsView({
                 <option value="anthropic">Claude (API de Anthropic)</option>
                 <option value="claude_cli">Claude CLI (suscripción)</option>
                 <option value="agy">Antigravity CLI (agy)</option>
+                <option value="openrouter">OpenRouter (catálogo multimodelo)</option>
               </select>
             </div>
 
@@ -506,7 +507,7 @@ export default function SettingsView({
                 type="text"
                 value={settings.defaultModel}
                 onChange={(e) => handleChange('defaultModel', e.target.value)}
-                placeholder="Por ejemplo: qwen2.5-coder:7b, llama-3.3-70b-versatile, gpt-4o"
+                placeholder="Por ejemplo: gemini-4-neon-medium, gemini-3.8-flash, qwen2.5-coder:7b"
                 style={{
                   width: '100%',
                   padding: '9px 12px',

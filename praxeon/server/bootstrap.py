@@ -23,6 +23,7 @@ from praxeon.agents.templates import AgentTemplateCatalog
 from praxeon.config import PraxeonConfig, default_config, resolve_cache_dir
 from praxeon.context.manager import ContextManager
 from praxeon.integrations.mcp_client import McpConfigStore, McpManager
+from praxeon.model_catalog import ModelCatalogService
 from praxeon.policy.engine import PolicyEngine
 from praxeon.policy.registry import ToolRegistry
 from praxeon.providers.base import BaseReasoningProvider
@@ -103,6 +104,7 @@ class RuntimeComponents:
     adaptive_runtime: AdaptiveAgentRuntime
     cli_pool: CliSessionPool
     approval_rules: ApprovalRuleStore
+    model_catalog: ModelCatalogService
     auth_service: AuthService
     remote_devices: RemoteDeviceService
     remote_security: RemoteSecurityGuard
@@ -171,6 +173,7 @@ def build_components(
     provider: BaseReasoningProvider | None = None,
     cli_pool: CliSessionPool | None = None,
     approval_rules: ApprovalRuleStore | None = None,
+    model_catalog: ModelCatalogService | None = None,
 ) -> RuntimeComponents:
     """Construye y conecta los colaboradores del servicio. Lo que se pase ya construido se usa tal cual."""
     cfg = config or default_config
@@ -244,6 +247,7 @@ def build_components(
         adaptive_runtime=adaptive,
         cli_pool=cli_pool if cli_pool is not None else CliSessionPool(reaper_interval_seconds=60.0),
         approval_rules=approval_rules if approval_rules is not None else ApprovalRuleStore(db_path=db("approval_rules.db")),
+        model_catalog=model_catalog if model_catalog is not None else ModelCatalogService(cache_path=db("model_catalog_cache.json")),
         auth_service=AuthService(revocation_db_path=db("auth_revocations.db")),
         remote_devices=RemoteDeviceService(db_path=db("remote_devices.db")),
         remote_security=RemoteSecurityGuard(audit_log_path=db("remote_audit.jsonl")),

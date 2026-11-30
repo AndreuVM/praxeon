@@ -35,7 +35,7 @@ api_router.include_router(approval_rules_router, dependencies=[Depends(require_r
 api_router.include_router(events_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(health_router)
 api_router.include_router(metrics_router, dependencies=[Depends(require_route_permission(P.METRICS_READ, P.ADMIN_SETTINGS))])
-api_router.include_router(providers_router, dependencies=[Depends(require_route_permission(P.AGENT_READ, P.ADMIN_SETTINGS))])
+api_router.include_router(providers_router, dependencies=[Depends(require_route_permission(P.AGENT_READ, P.SESSION_EXECUTE))])
 api_router.include_router(workflow_approvals_router, dependencies=[Depends(require_route_permission(P.WORKFLOW_READ, P.SESSION_EXECUTE))])
 api_router.include_router(workflows_router, dependencies=[Depends(require_route_permission(P.WORKFLOW_READ, P.WORKFLOW_WRITE))])
 api_router.include_router(mcp_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])

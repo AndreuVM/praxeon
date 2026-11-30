@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from praxeon.config import PraxeonConfig
     from praxeon.context.manager import ContextManager
     from praxeon.integrations.mcp_client import McpManager
+    from praxeon.model_catalog import ModelCatalogService
     from praxeon.policy.engine import PolicyEngine
     from praxeon.policy.registry import ToolRegistry
     from praxeon.reasoning.classifier import CommandClassifier
@@ -95,6 +96,7 @@ class RuntimeHost:
     adaptive_runtime: AdaptiveAgentRuntime
     cli_pool: CliSessionPool
     approval_rules: ApprovalRuleStore
+    model_catalog: ModelCatalogService
 
     auth_service: AuthService
     session_service: SessionService

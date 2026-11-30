@@ -158,6 +158,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         self.adaptive_runtime = c.adaptive_runtime
         self.cli_pool = c.cli_pool
         self.approval_rules = c.approval_rules
+        self.model_catalog = c.model_catalog
 
         # Servicios de dominio
         self.auth_service = c.auth_service
@@ -743,17 +744,30 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
                 "category": "decision_provider",
             })
 
-        llm_providers = [
-            {"provider_id": "simulator", "name": "Simulated Agent (Offline)", "default_model": "simulator-agent", "type": "offline"},
-            {"provider_id": "groq", "name": "Groq Cloud", "default_model": "llama-3.3-70b-versatile", "type": "cloud"},
-            {"provider_id": "ollama", "name": "Ollama Local", "default_model": "qwen2.5-coder:7b", "type": "local"},
-            {"provider_id": "gemini", "name": "Google Gemini", "default_model": "gemini-1.5-flash", "type": "cloud"},
-            {"provider_id": "anthropic", "name": "Anthropic Claude (API)", "default_model": "claude-sonnet-5-5", "type": "cloud"},
-            {"provider_id": "claude_cli", "name": "Claude CLI (suscripción)", "default_model": "sonnet", "type": "local"},
-            {"provider_id": "agy", "name": "Antigravity CLI (agy)", "default_model": "gemini-3.8-flash-medium", "type": "local"},
-            {"provider_id": "openai", "name": "OpenAI", "default_model": "gpt-4o-mini", "type": "cloud"},
-            {"provider_id": "openrouter", "name": "OpenRouter", "default_model": "anthropic/claude-3.5-sonnet", "type": "cloud"},
-        ]
+        provider_specs = (
+            ("simulator", "Simulated Agent (Offline)", "offline"),
+            ("groq", "Groq Cloud", "cloud"),
+            ("ollama", "Ollama Local", "local"),
+            ("gemini", "Google Gemini", "cloud"),
+            ("anthropic", "Anthropic Claude (API)", "cloud"),
+            ("claude_cli", "Claude CLI (suscripción)", "local"),
+            ("agy", "Antigravity CLI (agy)", "local"),
+            ("openai", "OpenAI", "cloud"),
+            ("openrouter", "OpenRouter", "cloud"),
+        )
+        llm_providers = []
+        for pid, display_name, ptype in provider_specs:
+            snap = self.model_catalog.get_provider_snapshot(pid)
+            llm_providers.append({
+                "provider_id": pid,
+                "name": display_name,
+                "default_model": snap.default_model,
+                "type": ptype,
+                "models": list(snap.models),
+                "models_source": snap.source,
+                "models_updated_at": snap.updated_at,
+                "auto_refresh_supported": snap.auto_refresh_supported,
+            })
 
         return {
             "decision_providers": decision_providers,

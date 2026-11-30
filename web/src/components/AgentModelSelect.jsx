@@ -1,5 +1,12 @@
-import React, { useState } from 'react';
-import { addCustomModel, hasModels, modelsFor } from '../utils/modelCatalog';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  addCustomModel,
+  ensureLiveCatalog,
+  getCatalogVersion,
+  hasModels,
+  modelsFor,
+  subscribeModelCatalog,
+} from '../utils/modelCatalog';
 
 const CUSTOM = '__custom__';
 const fieldStyle = {
@@ -7,10 +14,16 @@ const fieldStyle = {
   padding: '7px 10px', fontSize: '12.5px', color: 'var(--text)',
 };
 
-// Modelo del agente: desplegable con los modelos conocidos del proveedor; «Otro…» permite escribir uno que no esté en la lista.
+// Modelo del agente: desplegable con los modelos conocidos del proveedor (actualizados automáticamente desde el servidor); «Otro…» permite escribir uno que no esté en la lista.
 export default function AgentModelSelect({ provider, value, onChange }) {
   const [typing, setTyping] = useState(false);
   const [draft, setDraft] = useState('');
+
+  useSyncExternalStore(subscribeModelCatalog, getCatalogVersion, getCatalogVersion);
+
+  useEffect(() => {
+    ensureLiveCatalog();
+  }, []);
 
   if (!hasModels(provider)) {
     return <input type="text" value={value} onChange={(e) => onChange(e.target.value)} placeholder="nombre del modelo" aria-label="Modelo" style={fieldStyle} />;
