@@ -29,6 +29,7 @@ from praxeon.domain.models import (
     ActionCandidate,
     Goal,
 )
+from praxeon.runtime.approval_rules import extract_approval_signature
 from praxeon.runtime.executor import PolicyViolation
 from praxeon.runtime.state import SessionState, StepRecord
 from praxeon.server.schemas.action import ProposeActionRequest
@@ -222,6 +223,16 @@ class DecisionPipelineMixin(RuntimeHost):
         }
 
         # 3. Pestaña: Policy
+        tool_name_detail = action.tool_call.tool_name if action.tool_call else None
+        tool_args_detail = action.tool_call.arguments if action.tool_call else {}
+        tool_spec_detail = self.registry.get_tool(tool_name_detail) if tool_name_detail and getattr(self, "registry", None) else None
+        approval_sig = extract_approval_signature(
+            tool_name_detail,
+            tool_args_detail,
+            operation_assessment=record.get("operation_assessment"),
+            risk_assessment=risk,
+            tool_source=tool_spec_detail.source if tool_spec_detail is not None else None,
+        )
         policy_tab = {
             "decision": policy.decision,
             "reason_codes": policy.reason_codes,
@@ -231,6 +242,7 @@ class DecisionPipelineMixin(RuntimeHost):
             "operation_category": record.get("operation_category") or (
                 receipt.operation_category if hasattr(receipt, "operation_category") else None
             ),
+            "approval_rule_suggestion": approval_sig.to_suggestion_dict(),
         }
 
         # 4. Pestaña: Receipt
@@ -390,6 +402,7 @@ class DecisionPipelineMixin(RuntimeHost):
         operator_token: str | None = None,
         caller_is_verified_operator: bool = False,
         security_profile: str | None = None,
+        remember_scope: str = "once",
     ) -> ConfirmDecisionResponse:
         """Autoriza o bloquea una decisión en espera de aprobación humana (delegado en StepExecutionCoordinator)."""
         return self.step_coordinator.confirm_decision(
@@ -402,6 +415,7 @@ class DecisionPipelineMixin(RuntimeHost):
             operator_token=operator_token,
             caller_is_verified_operator=caller_is_verified_operator,
             security_profile=security_profile,
+            remember_scope=remember_scope,
         )
 
     def _confirm_decision_impl(
@@ -415,6 +429,7 @@ class DecisionPipelineMixin(RuntimeHost):
         operator_token: str | None = None,
         caller_is_verified_operator: bool = False,
         security_profile: str | None = None,
+        remember_scope: str = "once",
     ) -> ConfirmDecisionResponse:
         """Implementación interna de autorización o bloqueo de decisión."""
         with self._lock:
@@ -491,12 +506,87 @@ class DecisionPipelineMixin(RuntimeHost):
 
             self.decision_repository.save(record)
 
+            # Guardar regla de aprobación recordada si el operador eligió «chat» o «workspace»
+            saved_rule_dict: dict[str, Any] | None = None
+            clean_remember = str(remember_scope or "once").strip().lower()
+            rules_store = getattr(self, "approval_rules", None)
+            if clean_remember in ("chat", "workspace") and rules_store is not None:
+                tool_name = action.tool_call.tool_name if action.tool_call else None
+                tool_args = action.tool_call.arguments if action.tool_call else {}
+                tool_spec = self.registry.get_tool(tool_name) if tool_name and getattr(self, "registry", None) else None
+                sig = extract_approval_signature(
+                    tool_name,
+                    tool_args,
+                    operation_assessment=record.get("operation_assessment"),
+                    risk_assessment=record.get("risk"),
+                    tool_source=tool_spec.source if tool_spec is not None else None,
+                )
+                if sig.eligible:
+                    with self._lock:
+                        sess_meta = dict((self._sessions_meta.get(session_id) or {}).get("metadata") or {})
+                        running_m = dict(self._running_missions.get(session_id) or {})
+                    st_state = self.state_store.load_state(session_id)
+                    state_meta = st_state.metadata if st_state and st_state.metadata else {}
+                    resolved_chat = (
+                        sess_meta.get("chat_id")
+                        or running_m.get("chat_id")
+                        or state_meta.get("chat_id")
+                    )
+                    resolved_ws = (
+                        sess_meta.get("workspace_root")
+                        or sess_meta.get("working_directory")
+                        or running_m.get("workspace_root")
+                        or state_meta.get("workspace_root")
+                        or state_meta.get("working_directory")
+                    )
+                    if not resolved_ws:
+                        from praxeon import workspace_files
+                        resolved_ws = str(workspace_files.workspace_root())
+                    try:
+                        saved = rules_store.save_rule(
+                            sig,
+                            scope="workspace" if clean_remember == "workspace" else "chat",
+                            execution_mode=session_mode,
+                            workspace_root=str(resolved_ws) if resolved_ws else None,
+                            chat_id=str(resolved_chat) if resolved_chat else None,
+                            session_id=session_id,
+                            created_by=effective_operator_id,
+                        )
+                        saved_rule_dict = saved.to_dict()
+                        logger.info(
+                            "[SECURITY AUDIT] Regla de aprobación guardada '%s' (%s, scope=%s, mode=%s) por %s.",
+                            saved.rule_id,
+                            saved.label,
+                            saved.scope,
+                            saved.execution_mode,
+                            effective_operator_id,
+                        )
+                    except ValueError as exc:
+                        logger.info("No se guardó regla de aprobación para %s: %s", decision_id, exc)
+                else:
+                    logger.info(
+                        "Decisión %s aprobada solo esta vez (no elegible para recordar: %s).",
+                        decision_id,
+                        sig.ineligible_reason,
+                    )
+
+            approval_event_payload: dict[str, Any] = {
+                "approved": True,
+                "reason": reason,
+                "actor": actor,
+                "operator_id": effective_operator_id,
+                "role": effective_role,
+                "remember_scope": clean_remember,
+            }
+            if saved_rule_dict is not None:
+                approval_event_payload["saved_rule"] = saved_rule_dict
+
             self.event_bus.emit(
                 session_id=session_id,
                 event_type=EventType.APPROVAL_COMPLETED,
                 node_id=record["action_id"],
                 decision_id=decision_id,
-                payload={"approved": True, "reason": reason, "actor": actor, "operator_id": effective_operator_id, "role": effective_role},
+                payload=approval_event_payload,
             )
             self.event_bus.emit(
                 session_id=session_id,
@@ -508,11 +598,16 @@ class DecisionPipelineMixin(RuntimeHost):
             return ConfirmDecisionResponse(
                 decision_id=decision_id,
                 status="ALLOW",
-                message="Decisión autorizada por operador humano. Capability emitido.",
+                message=(
+                    f"Decisión autorizada y recordada ({saved_rule_dict['label']}). Capability emitido."
+                    if saved_rule_dict is not None
+                    else "Decisión autorizada por operador humano. Capability emitido."
+                ),
                 execution_mode=session_mode,
                 operator_id=effective_operator_id,
                 role=effective_role,
                 capability=capability_dict,
+                saved_rule=saved_rule_dict,
                 confirmed_at=now,
             )
         else:

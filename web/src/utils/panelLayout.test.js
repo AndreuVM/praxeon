@@ -181,6 +181,13 @@ describe('aprobaciones y avisos', () => {
     expect(pendingApprovals(state)).toEqual([{ nodeId: 'a', decisionId: 'd_a', tool: 'run_command', command: 'git push', riskLevel: 'HIGH', laya: 0.7 }]);
     expect(pendingApprovals({ ...state, isRunning: false })).toEqual([]);
   });
+  it('propaga ruleSuggestion cuando existe en la decisión retenida', () => {
+    const suggestion = { eligible: true, rule_label: 'run_command: git commit', match_kind: 'command_family', match_value: 'git commit' };
+    const state = { isRunning: true, decisionsMap: { a: { ...review('a'), approvalRuleSuggestion: suggestion } } };
+    expect(pendingApprovals(state)).toEqual([
+      { nodeId: 'a', decisionId: 'd_a', tool: 'run_command', command: 'git push', riskLevel: 'HIGH', laya: 0.7, ruleSuggestion: suggestion },
+    ]);
+  });
   it('la cola global junta las de todos los paneles con su panel', () => {
     const q = approvalQueue([
       { id: 'main', label: 'Agente 1', state: { isRunning: true, decisionsMap: { a: review('a') } } },

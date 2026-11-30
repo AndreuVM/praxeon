@@ -47,14 +47,14 @@ def test_delete_chat_cli_evicts_idle_and_respects_active_lease(tmp_path):
     # 1. Sin entrada en el pool: idempotente -> evicted=False
     r0 = client.delete("/v1/chats/c-inexistente/cli")
     assert r0.status_code == 200
-    assert r0.json()["data"] == {"chat_id": "c-inexistente", "evicted": False}
+    assert r0.json()["data"] == {"chat_id": "c-inexistente", "evicted": False, "cleared_approval_rules": 0}
 
     # 2. Entrada prestada (misión activa): NO se mata -> evicted=False
     active_llm = _DummyCliLLM()
     lease = service.cli_pool.acquire(chat_id="c-activo", key=_make_key(), factory=lambda: active_llm)
     r_busy = client.delete("/v1/chats/c-activo/cli")
     assert r_busy.status_code == 200
-    assert r_busy.json()["data"] == {"chat_id": "c-activo", "evicted": False}
+    assert r_busy.json()["data"] == {"chat_id": "c-activo", "evicted": False, "cleared_approval_rules": 0}
     assert active_llm.closed == 0
     assert active_llm.alive is True
 
@@ -62,7 +62,7 @@ def test_delete_chat_cli_evicts_idle_and_respects_active_lease(tmp_path):
     assert service.cli_pool.release(lease, keep=True) is True
     r_idle = client.delete("/v1/chats/c-activo/cli")
     assert r_idle.status_code == 200
-    assert r_idle.json()["data"] == {"chat_id": "c-activo", "evicted": True}
+    assert r_idle.json()["data"] == {"chat_id": "c-activo", "evicted": True, "cleared_approval_rules": 0}
     assert active_llm.closed == 1
     assert service.cli_pool.stats()["metrics"]["explicit_close"] == 1
 
@@ -106,7 +106,7 @@ def test_delete_chat_cli_enforces_remote_scope_and_pause(tmp_path):
         headers={"Authorization": f"Bearer {token_ctrl}"},
     )
     assert r_ctrl.status_code == 200
-    assert r_ctrl.json()["data"] == {"chat_id": "c-remoto", "evicted": True}
+    assert r_ctrl.json()["data"] == {"chat_id": "c-remoto", "evicted": True, "cleared_approval_rules": 0}
     assert llm.closed == 1
 
     # Con acceso remoto pausado -> 503

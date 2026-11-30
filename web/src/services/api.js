@@ -492,16 +492,57 @@ export async function fetchSessionDecisions(sessionId) {
 }
 
 export async function confirmDecision(decisionId, approved = true, reason = '', operatorId = 'operator_admin', role = 'operator', options = {}) {
+  const payload = {
+    approved,
+    reason: reason || (approved ? 'Authorized from Decision Inspector' : 'Rechazado por operador'),
+    operator_id: operatorId,
+    role: role,
+  };
+  if (options?.rememberScope && options.rememberScope !== 'once') {
+    payload.remember_scope = options.rememberScope;
+  }
   const res = await authFetch(`${API_BASE}/decisions/${decisionId}/confirm`, {
     method: 'POST',
-    body: JSON.stringify({
-      approved,
-      reason: reason || (approved ? 'Authorized from Decision Inspector' : 'Rechazado por operador'),
-      operator_id: operatorId,
-      role: role,
-    }),
+    body: JSON.stringify(payload),
     includeRemoteOperatorToken: Boolean(options?.includeRemoteOperatorToken),
     remoteOperatorToken: options?.remoteOperatorToken || null,
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  return await res.json();
+}
+
+export async function fetchApprovalRules({ scope = null, workspace = null, chatId = null } = {}) {
+  try {
+    const params = new URLSearchParams();
+    if (scope) params.set('scope', scope);
+    if (workspace) params.set('workspace', workspace);
+    if (chatId) params.set('chat_id', chatId);
+    const qs = params.toString();
+    const res = await authFetch(`${API_BASE}/approval-rules${qs ? `?${qs}` : ''}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    console.warn('[PRAXEON API] Error fetching approval rules:', err);
+    return null;
+  }
+}
+
+export async function revokeApprovalRule(ruleId) {
+  const res = await authFetch(`${API_BASE}/approval-rules/${encodeURIComponent(ruleId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  return await res.json();
+}
+
+export async function clearApprovalRules({ scope = null, workspace = null, chatId = null } = {}) {
+  const params = new URLSearchParams();
+  if (scope) params.set('scope', scope);
+  if (workspace) params.set('workspace', workspace);
+  if (chatId) params.set('chat_id', chatId);
+  const qs = params.toString();
+  const res = await authFetch(`${API_BASE}/approval-rules${qs ? `?${qs}` : ''}`, {
+    method: 'DELETE',
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return await res.json();

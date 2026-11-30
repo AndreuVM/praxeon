@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from praxeon.reasoning.risk import RiskEngine
     from praxeon.routing.router import AgentRouter
     from praxeon.runtime.adaptive.runtime import AdaptiveAgentRuntime
+    from praxeon.runtime.approval_rules import ApprovalRuleStore
     from praxeon.runtime.cli_pool import CliSessionPool
     from praxeon.runtime.decision_store import SqliteDecisionRepository
     from praxeon.runtime.event_bus import EventBus
@@ -93,6 +94,7 @@ class RuntimeHost:
     workflow_editor_service: WorkflowEditorService
     adaptive_runtime: AdaptiveAgentRuntime
     cli_pool: CliSessionPool
+    approval_rules: ApprovalRuleStore
 
     auth_service: AuthService
     session_service: SessionService
@@ -133,6 +135,7 @@ class RuntimeHost:
             operator_token: str | None = None,
             caller_is_verified_operator: bool = False,
             security_profile: str | None = None,
+            remember_scope: str = "once",
         ) -> ConfirmDecisionResponse: ...
 
         def execute_decision(

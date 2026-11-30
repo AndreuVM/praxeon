@@ -124,6 +124,10 @@ export default function StepDetail({ decision = null, session = {}, title = '', 
   const grounding = Math.round((evidenceTab.groundingScore ?? 0.85) * 100);
   const claims = evidenceTab.claims || [];
   const requiresConfirmation = Boolean(policyDecision.requiresConfirmation);
+  const ruleSuggestion = decision.approvalRuleSuggestion || decision.policyTab?.approval_rule_suggestion || null;
+  const canRememberRule =
+    String(riskLevel || '').toUpperCase() !== 'CRITICAL' &&
+    (!ruleSuggestion || ruleSuggestion.eligible !== false);
   const yesNo = (v) => (v ? 'Sí' : 'No');
 
   const copyText = (text, setter) => {
@@ -314,13 +318,40 @@ export default function StepDetail({ decision = null, session = {}, title = '', 
             </div>
           </div>
         ) : isConfirming ? (
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button type="button" onClick={() => { onApprove?.(decisionId, nodeId); setIsConfirming(false); }} className="btn btn-primary" style={{ flex: 1 }}>
-              Aprobar
-            </button>
-            <button type="button" onClick={() => setIsRejecting(true)} className="btn btn-secondary" style={{ flex: 1 }}>
-              Rechazar…
-            </button>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" onClick={() => { onApprove?.(decisionId, nodeId); setIsConfirming(false); }} className="btn btn-primary" style={{ flex: 1 }}>
+                Aprobar
+              </button>
+              <button type="button" onClick={() => setIsRejecting(true)} className="btn btn-secondary" style={{ flex: 1 }}>
+                Rechazar…
+              </button>
+            </div>
+            {canRememberRule && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--line)' }}>
+                <span style={{ fontSize: 'var(--fs-label)', color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+                  No volver a preguntar{ruleSuggestion?.label ? ` (${ruleSuggestion.label})` : ''}:
+                </span>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ flex: 1, padding: '5px 8px', fontSize: 'var(--fs-secondary)' }}
+                    onClick={() => { onApprove?.(decisionId, nodeId, { rememberScope: 'chat' }); setIsConfirming(false); }}
+                  >
+                    En este chat
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ flex: 1, padding: '5px 8px', fontSize: 'var(--fs-secondary)' }}
+                    onClick={() => { onApprove?.(decisionId, nodeId, { rememberScope: 'workspace' }); setIsConfirming(false); }}
+                  >
+                    En este workspace
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <button type="button" onClick={() => setIsConfirming(true)} className="btn btn-secondary" style={{ width: '100%' }}>

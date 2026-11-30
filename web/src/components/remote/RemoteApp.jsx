@@ -575,7 +575,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
                 title={selectedNode && selectedNodeId !== 'start' ? selectedNode.label : ''}
                 session={session}
                 readOnly={!caps.canControl}
-                onApprove={(decId, nId) => {
+                onApprove={(decId, nId, extraOptions = null) => {
                   const full = isDecisionFullAccess(selectedDecision, session);
                   if (full && !caps.canFullAccess) {
                     notify('Aprobar acciones Full Access requiere alcance «total».');
@@ -587,7 +587,11 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
                     setTab('approvals');
                     return;
                   }
-                  agent.approve(decId, nId, full ? { includeRemoteOperatorToken: true, remoteOperatorToken: operatorToken.trim() } : null);
+                  const opts = {
+                    ...(extraOptions || {}),
+                    ...(full ? { includeRemoteOperatorToken: true, remoteOperatorToken: operatorToken.trim() } : {}),
+                  };
+                  agent.approve(decId, nId, Object.keys(opts).length > 0 ? opts : null);
                 }}
                 onReject={(decId, reason, nId) => agent.reject(decId, reason, nId)}
                 onExecute={(decId, cap) => {

@@ -116,6 +116,20 @@ export default function RemoteApprovalsTab({
             const missingOpToken = full && caps.canFullAccess && !operatorToken.trim();
             const isRejecting = rejectingId === item.decisionId;
             const busy = busyKey === item.decisionId;
+            const suggestion = item.ruleSuggestion || decisionsMap[item.nodeId]?.approvalRuleSuggestion || null;
+            const canRemember =
+              allowedToApprove &&
+              String(item.riskLevel || '').toUpperCase() !== 'CRITICAL' &&
+              (!suggestion || suggestion.eligible !== false);
+            const buildApproveOpts = (rememberScope) => {
+              const opts = {};
+              if (rememberScope && rememberScope !== 'once') opts.rememberScope = rememberScope;
+              if (full) {
+                opts.includeRemoteOperatorToken = true;
+                opts.remoteOperatorToken = operatorToken.trim();
+              }
+              return Object.keys(opts).length > 0 ? opts : null;
+            };
 
             return (
               <div key={item.decisionId} className="remote-card" style={{ borderColor: full ? 'var(--bad)' : 'var(--line)', gap: '10px' }}>
@@ -167,30 +181,67 @@ export default function RemoteApprovalsTab({
                 </div>
 
                 {caps.canControl && !isRejecting && (
-                  <div style={{ display: 'flex', gap: '8px' }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ flex: 1, minHeight: '42px' }}
-                      disabled={busy}
-                      onClick={() => { setRejectingId(item.decisionId); setRejectReason(''); }}
-                    >
-                      <X size={14} /> Rechazar
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ flex: 1, minHeight: '42px' }}
-                      disabled={busy || !allowedToApprove || missingOpToken}
-                      title={missingOpToken ? 'Introduce tu X-Remote-Operator-Token arriba' : undefined}
-                      onClick={() =>
-                        runAction(item.decisionId, () =>
-                          onApproveDecision?.(item, full ? { includeRemoteOperatorToken: true, remoteOperatorToken: operatorToken.trim() } : null)
-                        )
-                      }
-                    >
-                      <Check size={14} /> Aprobar
-                    </button>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ flex: 1, minHeight: '42px' }}
+                        disabled={busy}
+                        onClick={() => { setRejectingId(item.decisionId); setRejectReason(''); }}
+                      >
+                        <X size={14} /> Rechazar
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ flex: 1, minHeight: '42px' }}
+                        disabled={busy || !allowedToApprove || missingOpToken}
+                        title={missingOpToken ? 'Introduce tu X-Remote-Operator-Token arriba' : undefined}
+                        onClick={() =>
+                          runAction(item.decisionId, () =>
+                            onApproveDecision?.(item, buildApproveOpts('once'))
+                          )
+                        }
+                      >
+                        <Check size={14} /> Aprobar
+                      </button>
+                    </div>
+                    {canRemember && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--line)' }}>
+                        <span style={{ fontSize: 'var(--fs-label)', color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+                          Aprobar y no volver a preguntar{suggestion?.label ? ` (${suggestion.label})` : ''}:
+                        </span>
+                        <div style={{ display: 'flex', gap: '8px' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ flex: 1, minHeight: '38px', fontSize: 'var(--fs-secondary)' }}
+                            disabled={busy || missingOpToken}
+                            onClick={() =>
+                              runAction(item.decisionId, () =>
+                                onApproveDecision?.(item, buildApproveOpts('chat'))
+                              )
+                            }
+                          >
+                            En este chat
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ flex: 1, minHeight: '38px', fontSize: 'var(--fs-secondary)' }}
+                            disabled={busy || missingOpToken}
+                            onClick={() =>
+                              runAction(item.decisionId, () =>
+                                onApproveDecision?.(item, buildApproveOpts('workspace'))
+                              )
+                            }
+                          >
+                            En este workspace
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

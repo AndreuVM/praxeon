@@ -32,10 +32,23 @@ export default function ApprovalPopup({ approvals = [], onApprove, onReject, onV
 
   const command = (current.command || '').replace(/\s+/g, ' ').trim();
   const shortCommand = command.length > 110 ? `${command.slice(0, 107)}…` : command;
+  const suggestion = current.ruleSuggestion || null;
+  const canRemember =
+    String(current.riskLevel || '').toUpperCase() !== 'CRITICAL' &&
+    (!suggestion || suggestion.eligible !== false);
+  const ruleLabel = suggestion?.label || current.tool || '';
 
-  const approve = async () => {
+  const approve = async (rememberScope = 'once') => {
     setBusy(true);
-    try { await onApprove?.(current); } finally { setBusy(false); }
+    try {
+      if (rememberScope && rememberScope !== 'once') {
+        await onApprove?.(current, { rememberScope });
+      } else {
+        await onApprove?.(current);
+      }
+    } finally {
+      setBusy(false);
+    }
   };
   const confirmReject = async () => {
     if (!reason.trim()) {
@@ -88,12 +101,64 @@ export default function ApprovalPopup({ approvals = [], onApprove, onReject, onV
               <button ref={rejectBtnRef} type="button" className="btn btn-secondary" disabled={busy} onClick={() => setRejecting(true)}>
                 Rechazar
               </button>
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={approve}>
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={() => approve('once')}>
                 Aprobar
               </button>
             </div>
           )}
         </div>
+
+        {!rejecting && canRemember && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+              paddingTop: '8px',
+              borderTop: '1px solid var(--line)',
+              fontSize: 'var(--fs-secondary)',
+            }}
+          >
+            <span style={{ color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+              Aprobar y no volver a preguntar
+              {ruleLabel ? (
+                <>
+                  {' '}para{' '}
+                  <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)', fontSize: 'var(--fs-code)' }}>{ruleLabel}</code>
+                </>
+              ) : null}
+              :
+            </span>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '4px 10px', fontSize: 'var(--fs-secondary)' }}
+                disabled={busy}
+                onClick={() => approve('chat')}
+              >
+                En este chat
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '4px 10px', fontSize: 'var(--fs-secondary)' }}
+                disabled={busy}
+                onClick={() => approve('workspace')}
+              >
+                Siempre en este workspace
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!rejecting && !canRemember && suggestion?.reason && (
+          <div style={{ paddingTop: '6px', borderTop: '1px solid var(--line)', fontSize: 'var(--fs-label)', color: 'var(--muted)' }}>
+            Confirmación obligatoria cada vez: {suggestion.reason}
+          </div>
+        )}
 
         {rejecting && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>

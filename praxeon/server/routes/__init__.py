@@ -6,6 +6,7 @@ from praxeon.server.auth_deps import require_route_permission
 from praxeon.server.remote_policy import require_local_only
 from praxeon.server.services.auth_service import Permission as P
 from praxeon.server.routes.agents import router as agents_router
+from praxeon.server.routes.approval_rules import router as approval_rules_router
 from praxeon.server.routes.auth import auth_router
 from praxeon.server.routes.chats import router as chats_router
 from praxeon.server.routes.decisions import router as decisions_router
@@ -30,6 +31,7 @@ api_router.include_router(sessions_router, dependencies=[Depends(require_route_p
 api_router.include_router(chats_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(agents_router, dependencies=[Depends(require_route_permission(P.AGENT_READ, P.AGENT_WRITE))])
 api_router.include_router(decisions_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
+api_router.include_router(approval_rules_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(events_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(health_router)
 api_router.include_router(metrics_router, dependencies=[Depends(require_route_permission(P.METRICS_READ, P.ADMIN_SETTINGS))])

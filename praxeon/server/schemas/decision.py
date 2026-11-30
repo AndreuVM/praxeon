@@ -1,7 +1,7 @@
 """Esquemas de respuesta y confirmación de decisiones para PRAXEON 1.0 (Sección 3.3 y 6.3)."""
 
 from datetime import datetime, UTC
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -79,6 +79,10 @@ class ConfirmDecisionRequest(BaseModel):
     actor: str | None = Field("human_operator", description="Identidad del supervisor humano")
     operator_id: str | None = Field("operator_admin", description="ID de usuario del operador humano")
     operator_token: str | None = Field(None, description="Token o clave del operador para autenticación e integridad de confirmación (Finding 14)")
+    remember_scope: Literal["once", "chat", "workspace"] = Field(
+        "once",
+        description="Alcance de memoria de la aprobación: 'once' (solo esta vez), 'chat' (en este hilo de chat) o 'workspace' (siempre en este workspace)",
+    )
 
 
 class RejectDecisionRequest(BaseModel):
@@ -100,6 +104,7 @@ class ConfirmDecisionResponse(BaseModel):
     operator_id: str | None = None
     role: str | None = None
     capability: dict[str, Any] | None = None
+    saved_rule: dict[str, Any] | None = None
     confirmed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

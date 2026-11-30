@@ -432,6 +432,12 @@ export function reduceEvent(state, ev, ctx = {}) {
   if (evType === 'approval.requested' && ev.payload?.kind === 'node_failure') {
     mapNodes((n) => (n.wfNodeId === ev.node_id && !n.blockDone ? { ...n, blockFailed: true } : n));
   }
+  if (evType === 'approval.requested' && ev.payload?.approval_rule_suggestion) {
+    patchDecision(ev.node_id, (current) => ({
+      ...current,
+      approvalRuleSuggestion: ev.payload.approval_rule_suggestion,
+    }));
+  }
 
   if (evType === 'workflow.node_completed') {
     const w = ev.payload || {};

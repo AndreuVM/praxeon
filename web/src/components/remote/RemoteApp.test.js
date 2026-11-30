@@ -6,6 +6,7 @@ import RemotePairingView from './RemotePairingView';
 import RemoteSessionsTab from './RemoteSessionsTab';
 import RemoteChatTab from './RemoteChatTab';
 import RemoteApprovalsTab from './RemoteApprovalsTab';
+import ApprovalPopup from '../ApprovalPopup';
 import { scopeCapabilities } from '../../utils/remotePolicy';
 
 describe('RemoteApp y vistas móviles — smoke tests de renderizado', () => {
@@ -72,11 +73,58 @@ describe('RemoteApp y vistas móviles — smoke tests de renderizado', () => {
 
     const approvalsHtml = renderToString(
       React.createElement(RemoteApprovalsTab, {
-        pendingDecisions: [],
+        pendingDecisions: [
+          {
+            nodeId: 'act_1',
+            decisionId: 'd_1',
+            tool: 'run_command',
+            command: 'git push origin dev',
+            riskLevel: 'HIGH',
+            ruleSuggestion: { eligible: true, pattern: 'cmd:git push', label: 'run_command · git push' },
+          },
+        ],
         workflowActions: { approvals: [], failedNodes: [] },
         caps,
       }),
     );
     expect(approvalsHtml).toContain('Aprobaciones pendientes');
+    expect(approvalsHtml).toContain('En este chat');
+    expect(approvalsHtml).toContain('En este workspace');
+    expect(approvalsHtml).toContain('run_command · git push');
+
+    const popupEligible = renderToString(
+      React.createElement(ApprovalPopup, {
+        approvals: [
+          {
+            nodeId: 'act_1',
+            decisionId: 'd_1',
+            tool: 'run_command',
+            command: 'git commit -m "fix"',
+            riskLevel: 'MEDIUM',
+            ruleSuggestion: { eligible: true, pattern: 'cmd:git commit', label: 'run_command · git commit' },
+          },
+        ],
+      }),
+    );
+    expect(popupEligible).toContain('En este chat');
+    expect(popupEligible).toContain('Siempre en este workspace');
+    expect(popupEligible).toContain('run_command · git commit');
+
+    const popupIneligible = renderToString(
+      React.createElement(ApprovalPopup, {
+        approvals: [
+          {
+            nodeId: 'act_2',
+            decisionId: 'd_2',
+            tool: 'run_command',
+            command: 'cat .env',
+            riskLevel: 'HIGH',
+            ruleSuggestion: { eligible: false, pattern: '', label: 'run_command', reason: 'Acceso a recurso sensible' },
+          },
+        ],
+      }),
+    );
+    expect(popupIneligible).not.toContain('Siempre en este workspace');
+    expect(popupIneligible).toContain('Confirmación obligatoria cada vez');
   });
 });

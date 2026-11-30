@@ -116,6 +116,7 @@ def confirm_decision(
                 operator_token=None,
                 caller_is_verified_operator=True,
                 security_profile=prof,
+                remember_scope=req.remember_scope,
             )
             if is_fa and dec_sid:
                 verb = "Aprobó decisión Full Access" if req.approved else "Rechazó decisión Full Access"
@@ -131,6 +132,7 @@ def confirm_decision(
                 role=OPERATOR_ROLE,
                 operator_token=op_token,
                 security_profile=prof,
+                remember_scope=req.remember_scope,
             )
         return APIResponse(data=res)
     except KeyError:

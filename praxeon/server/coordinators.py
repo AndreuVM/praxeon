@@ -537,6 +537,7 @@ class StepExecutionCoordinator:
         operator_token: str | None = None,
         caller_is_verified_operator: bool = False,
         security_profile: str | None = None,
+        remember_scope: str = "once",
     ) -> ConfirmDecisionResponse:
         """Confirma o veta formalmente una decisión en espera de aprobación humana (REVIEW)."""
         return self.service._confirm_decision_impl(
@@ -549,6 +550,7 @@ class StepExecutionCoordinator:
             operator_token=operator_token,
             caller_is_verified_operator=caller_is_verified_operator,
             security_profile=security_profile,
+            remember_scope=remember_scope,
         )
 
     def reject_decision(

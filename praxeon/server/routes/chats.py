@@ -43,4 +43,13 @@ def release_chat_cli(
     )
 
     evicted = service.cli_pool.evict_chat(clean_id, force=False, reason="explicit_close")
-    return APIResponse(data={"chat_id": clean_id, "evicted": evicted})
+    has_active_mission = False
+    with service._lock:
+        has_active_mission = any(
+            isinstance(m, dict) and m.get("chat_id") == clean_id and not m.get("stopped")
+            for m in service._running_missions.values()
+        )
+    cleared_rules = 0
+    if not has_active_mission and getattr(service, "approval_rules", None) is not None:
+        cleared_rules = service.approval_rules.clear_chat(clean_id)
+    return APIResponse(data={"chat_id": clean_id, "evicted": evicted, "cleared_approval_rules": cleared_rules})

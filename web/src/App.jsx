@@ -564,7 +564,7 @@ function DesktopApp() {
   const handleLoadDemo = () => live.loadDemo();
 
   // Autorización humana, rechazo y ejecución: actúan sobre la sesión de este panel
-  const handleApprove = (decisionId, nodeId) => live.approve(decisionId, nodeId);
+  const handleApprove = (decisionId, nodeId, options = null) => live.approve(decisionId, nodeId, options);
   const handleReject = (decisionId, customReason, nodeId) => live.reject(decisionId, customReason, nodeId);
   const handleExecute = (decisionId, capability) => live.execute(decisionId, capability);
 

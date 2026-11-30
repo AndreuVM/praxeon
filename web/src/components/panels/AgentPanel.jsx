@@ -117,7 +117,7 @@ export default function AgentPanel({
           else openDrawer('step');
         })}
         onOpenDrawer={focusThen((tab) => openDrawer(tab))}
-        onApprove={(a) => store.approve(a.decisionId, a.nodeId)}
+        onApprove={(a, options) => store.approve(a.decisionId, a.nodeId, options)}
         onReject={(a, reason) => store.reject(a.decisionId, reason, a.nodeId)}
         onViewApproval={focusThen((a) => {
           store.setSelectedNodeId(a.nodeId);

@@ -17,6 +17,7 @@ export function pendingApprovals(state) {
       command: d.actionCommand,
       riskLevel: d.riskLevel,
       laya: d.semanticEvaluation?.[0]?.score,
+      ...(d.approvalRuleSuggestion ? { ruleSuggestion: d.approvalRuleSuggestion } : {}),
     }));
 }
 

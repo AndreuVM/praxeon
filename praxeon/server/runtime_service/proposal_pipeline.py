@@ -20,6 +20,7 @@ from praxeon.domain.decision import DecisionStatus, ExecutionMode, PolicyDecisio
 from praxeon.domain.events import EventType
 from praxeon.domain.models import ActionCandidate, ProviderAssessment, RiskLevel, ToolCall
 from praxeon.policy.loop_detector import estimate_loop_probability
+from praxeon.runtime.approval_rules import extract_approval_signature
 from praxeon.server.schemas.action import ProposeActionRequest
 from praxeon.server.schemas.decision import DecisionResponse, PolicyDTO, ProviderEvaluationDTO, RiskDTO
 
@@ -92,6 +93,7 @@ class ProposalContext:
     policy_decision: str = ""
     requires_confirmation: bool = False
     preauthorized_reason: str | None = None
+    approval_rule_suggestion: dict[str, Any] | None = None
     policy_dto: PolicyDTO | None = None
     capability_data: dict[str, Any] | None = None
     expires_at: datetime | None = None
@@ -585,6 +587,11 @@ class ResolveStatusStep(Step[ProposalContext]):
         step_confirmation = bool(session_meta.get("require_step_confirmation"))
         tool_call = ctx.built_action().tool_call
         tool = tool_call.tool_name if tool_call else None
+        tool_args = tool_call.arguments if tool_call else {}
+        registry = getattr(ctx.runtime, "registry", None)
+        tool_spec = registry.get_tool(tool) if registry is not None and tool else None
+        tool_source = tool_spec.source if tool_spec is not None else None
+
         if mode_val == "full_access" and full_access_authorized and not step_confirmation and ctx.runtime._may_auto_confirm(tool):
             # FULL_ACCESS autorizado por el operador (doble confirmación al activarlo): no se pide confirmación por paso.
             # BLOCK, REPLAN y riesgo CRÍTICO se resolvieron antes y siguen siendo innegociables.
@@ -598,10 +605,66 @@ class ResolveStatusStep(Step[ProposalContext]):
                 tool or "cognitive",
                 ", ".join(ctx.decision.reason_codes),
             )
-        else:
-            # Otros modos, Full Access sin autorización o con confirmación por paso: confirmación interactiva
-            ctx.status = "REVIEW"
-            ctx.policy_decision = "REQUIRE_HUMAN_CONFIRMATION"
+            return
+
+        # Comprobar reglas recordadas de «Confirmar y no volver a preguntar» (ámbito chat o workspace).
+        # BLOCK, REPLAN y CRITICAL ya se resolvieron antes y nunca llegan aquí; además `approval_rules.match`
+        # rechaza rutas sensibles, sintaxis ambigua, sustituciones dinámicas, riesgo superior y modo distinto.
+        rules_store = getattr(ctx.runtime, "approval_rules", None)
+        chat_id = session_meta.get("chat_id")
+        ws_root = (
+            session_meta.get("workspace_root")
+            or session_meta.get("working_directory")
+            or (ctx.state.metadata.get("workspace_root") if ctx.state and ctx.state.metadata else None)
+            or (ctx.state.metadata.get("working_directory") if ctx.state and ctx.state.metadata else None)
+        )
+        if not ws_root:
+            from praxeon import workspace_files
+            ws_root = str(workspace_files.workspace_root())
+        if not chat_id:
+            with ctx.runtime._lock:
+                running = ctx.runtime._running_missions.get(ctx.session_id)
+                if isinstance(running, dict):
+                    chat_id = running.get("chat_id")
+
+        if rules_store is not None:
+            matched_rule = rules_store.match(
+                tool=tool,
+                arguments=tool_args,
+                operation_assessment=ctx.op_assessment,
+                risk_assessment=ctx.risk_assessment,
+                tool_source=tool_source,
+                execution_mode=mode_val,
+                workspace_root=str(ws_root) if ws_root else None,
+                chat_id=str(chat_id) if chat_id else None,
+                session_id=ctx.session_id,
+            )
+            if matched_rule is not None:
+                ctx.requires_confirmation = False
+                ctx.status = ctx.policy_decision = "ALLOW"
+                ctx.preauthorized_reason = f"OPERATOR_APPROVAL_RULE:{matched_rule.rule_id}"
+                logger.warning(
+                    "[SECURITY AUDIT] Sesión '%s' preautorizada por regla del operador '%s' (%s, scope=%s, mode=%s) para '%s'.",
+                    ctx.session_id,
+                    matched_rule.rule_id,
+                    matched_rule.label,
+                    matched_rule.scope,
+                    mode_val,
+                    tool or "cognitive",
+                )
+                return
+
+        # Otros modos, Full Access sin autorización o con confirmación por paso: confirmación interactiva
+        ctx.status = "REVIEW"
+        ctx.policy_decision = "REQUIRE_HUMAN_CONFIRMATION"
+        sig = extract_approval_signature(
+            tool,
+            tool_args,
+            operation_assessment=ctx.op_assessment,
+            risk_assessment=ctx.risk_assessment,
+            tool_source=tool_source,
+        )
+        ctx.approval_rule_suggestion = sig.to_suggestion_dict()
 
 
 class IssueCapabilityStep(Step[ProposalContext]):
@@ -686,14 +749,17 @@ class PublishDecisionStep(Step[ProposalContext]):
             ctx.emit(EventType.CAPABILITY_ISSUED, ctx.capability_data or {}, decision_id=ctx.decision_id)
         elif ctx.status == "REVIEW":
             risk, policy = ctx.assessed()
+            approval_payload: dict[str, Any] = {
+                "risk_level": risk.level,
+                "reasons": risk.reasons,
+                "reason_code": policy.reason_codes,
+                "execution_mode": ctx.session_mode,
+            }
+            if ctx.approval_rule_suggestion is not None:
+                approval_payload["approval_rule_suggestion"] = ctx.approval_rule_suggestion
             ctx.emit(
                 EventType.APPROVAL_REQUESTED,
-                {
-                    "risk_level": risk.level,
-                    "reasons": risk.reasons,
-                    "reason_code": policy.reason_codes,
-                    "execution_mode": ctx.session_mode,
-                },
+                approval_payload,
                 decision_id=ctx.decision_id,
             )
         elif ctx.status == "BLOCK":

@@ -504,6 +504,39 @@ describe('acciones', () => {
     expect(store.getState()).toBe(frozen);
   });
 
+  it('approve con rememberScope envía el alcance y avisa cuando el servidor guarda la regla', async () => {
+    const env = makeEnv({
+      api: {
+        confirmDecision: vi.fn(async () => ({
+          data: {
+            decision_id: 'd_1',
+            status: 'ALLOW',
+            saved_rule: { rule_id: 'ar_1', scope: 'workspace', label: 'run_command · git push' },
+          },
+        })),
+      },
+    });
+    const store = new AgentSession(env.deps);
+    seed(store);
+    pushAll(env.streams[0], MANUAL.events);
+    const [nodeId, dec] = Object.entries(store.getState().decisionsMap).find(([, d]) => d.status === 'REVIEW');
+    const ok = await store.approve(dec.decisionId, nodeId, { rememberScope: 'workspace' });
+    expect(ok).toBe(true);
+    expect(env.api.confirmDecision).toHaveBeenCalledWith(
+      dec.decisionId,
+      true,
+      'Authorized from Decision Inspector',
+      'operator_admin',
+      'operator',
+      { rememberScope: 'workspace' },
+    );
+    expect(env.notify).toHaveBeenCalledWith(
+      expect.stringContaining('run_command · git push'),
+      { tone: 'info' },
+    );
+    expect(store.getState().logs.at(-1).message).toContain('recordada');
+  });
+
   it('reject: bloquea decisión y nodo y deja un mensaje del operador en el chat', async () => {
     const env = makeEnv();
     const store = new AgentSession(env.deps);

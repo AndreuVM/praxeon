@@ -140,6 +140,24 @@ describe('remote authFetch, operator token y WS', () => {
     expect(seenHeaders[5]).toEqual({ url: '/v1/workflows/executions/wfx-1/nodes/n1/approve', token: 'rop_secret_123' });
   });
 
+  it('envía remember_scope en confirmDecision solo cuando es chat o workspace', async () => {
+    const bodies = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      bodies.push(JSON.parse(init?.body || '{}'));
+      return makeResponse(200, { status: 'ok', data: { decision_id: 'd_1', approved: true } });
+    });
+
+    await confirmDecision('d_1', true, 'ok', 'op', 'operator');
+    await confirmDecision('d_2', true, 'ok', 'op', 'operator', { rememberScope: 'once' });
+    await confirmDecision('d_3', true, 'ok', 'op', 'operator', { rememberScope: 'chat' });
+    await confirmDecision('d_4', true, 'ok', 'op', 'operator', { rememberScope: 'workspace' });
+
+    expect(bodies[0].remember_scope).toBeUndefined();
+    expect(bodies[1].remember_scope).toBeUndefined();
+    expect(bodies[2].remember_scope).toBe('chat');
+    expect(bodies[3].remember_scope).toBe('workspace');
+  });
+
   it('pasa workspace explícito al subir adjuntos desde móvil', async () => {
     let calledUrl = '';
     globalThis.fetch = vi.fn(async (url) => {

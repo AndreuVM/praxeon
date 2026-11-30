@@ -1,7 +1,20 @@
-import React, { useState, useEffect } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { ShieldCheck, Trash2 } from 'lucide-react';
 import * as api from '../../services/api';
 import { ViewPage, ViewHeader, Chip, EmptyState } from '../ui';
+
+const MODE_LABELS = {
+  container: 'Aislado',
+  local_restricted: 'Sandbox local',
+  full_access: 'Full Access',
+};
+
+const RISK_LABELS = {
+  low: 'bajo',
+  medium: 'medio',
+  high: 'alto',
+  critical: 'crítico',
+};
 
 export default function SecurityView({
   _session = {},
@@ -9,6 +22,15 @@ export default function SecurityView({
   decisions: propDecisions = [],
 }) {
   const [decisions, setDecisions] = useState(propDecisions);
+  const [approvalRules, setApprovalRules] = useState([]);
+  const [revokingId, setRevokingId] = useState('');
+
+  const loadRules = useCallback(async () => {
+    const res = await api.fetchApprovalRules();
+    if (res && Array.isArray(res.data)) {
+      setApprovalRules(res.data);
+    }
+  }, []);
 
   useEffect(() => {
     async function loadSecurityEvents() {
@@ -24,7 +46,32 @@ export default function SecurityView({
       }
     }
     loadSecurityEvents();
-  }, [propDecisions]);
+    loadRules();
+  }, [propDecisions, loadRules]);
+
+  const handleRevokeRule = async (ruleId) => {
+    setRevokingId(ruleId);
+    try {
+      await api.revokeApprovalRule(ruleId);
+      setApprovalRules((prev) => prev.filter((r) => r.rule_id !== ruleId));
+    } catch (e) {
+      console.warn('Error revoking approval rule:', e);
+    } finally {
+      setRevokingId('');
+    }
+  };
+
+  const handleClearAllRules = async () => {
+    setRevokingId('*');
+    try {
+      await api.clearApprovalRules();
+      setApprovalRules([]);
+    } catch (e) {
+      console.warn('Error clearing approval rules:', e);
+    } finally {
+      setRevokingId('');
+    }
+  };
 
   // Real calculated security metrics
   const blockedDecisions = decisions.filter((d) => d.status === 'BLOCKED' || d.status === 'BLOCK');
@@ -98,6 +145,77 @@ export default function SecurityView({
         {stat('Vetos deterministas bloqueados', blockedDecisions.length, 'var(--bad)')}
         {stat('Compuertas de revisión humana activadas', reviewDecisions.length, 'var(--accent)')}
       </div>
+
+      <section>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '12px', flexWrap: 'wrap' }}>
+          <div>
+            <h2 style={{ fontSize: 'var(--fs-chat)', fontWeight: 600 }}>Aprobaciones recordadas («No volver a preguntar»)</h2>
+            <p style={{ fontSize: 'var(--fs-secondary)', color: 'var(--muted)', marginTop: '2px' }}>
+              Acciones preautorizadas por ti por chat o workspace. Nunca anulan vetos BLOCK ni riesgo crítico y emiten siempre recibo HMAC.
+            </p>
+          </div>
+          {approvalRules.length > 1 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={revokingId === '*'}
+              onClick={handleClearAllRules}
+            >
+              <Trash2 size={14} /> Revocar todas
+            </button>
+          )}
+        </div>
+        {approvalRules.length > 0 ? (
+          <div>
+            {approvalRules.map((rule, i) => {
+              const wsLabel = rule.workspace_root ? rule.workspace_root.split(/[\\/]/).filter(Boolean).pop() || rule.workspace_root : null;
+              const scopeText = rule.scope === 'workspace' ? `Workspace${wsLabel ? ` · ${wsLabel}` : ''}` : 'Este chat';
+              const modeText = MODE_LABELS[rule.execution_mode] || rule.execution_mode;
+              const riskText = RISK_LABELS[String(rule.max_risk_level || '').toLowerCase()] || rule.max_risk_level;
+              return (
+                <div
+                  key={rule.rule_id}
+                  style={{
+                    padding: '12px 0',
+                    borderTop: i === 0 ? '1px solid var(--line)' : 0,
+                    borderBottom: '1px solid var(--line)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: '1 1 300px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <code style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-code)', color: 'var(--text)' }}>{rule.label}</code>
+                      <Chip tone={rule.scope === 'workspace' ? 'accent' : undefined}>{scopeText}</Chip>
+                      <Chip>{modeText}</Chip>
+                    </div>
+                    <div style={{ fontSize: 'var(--fs-label)', color: 'var(--muted)' }} title={rule.workspace_root || undefined}>
+                      Hasta riesgo {riskText} · usada {rule.use_count || 0} {(rule.use_count || 0) === 1 ? 'vez' : 'veces'}
+                      {rule.workspace_root && rule.scope === 'workspace' ? ` · ${rule.workspace_root}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ padding: '5px 10px', fontSize: 'var(--fs-secondary)' }}
+                    disabled={revokingId === rule.rule_id || revokingId === '*'}
+                    onClick={() => handleRevokeRule(rule.rule_id)}
+                  >
+                    Revocar
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <EmptyState title="Sin aprobaciones recordadas">
+            Cuando elijas «En este chat» o «Siempre en este workspace» al aprobar una acción, la regla aparecerá aquí y podrás revocarla en cualquier momento.
+          </EmptyState>
+        )}
+      </section>
 
       <section>
         <h2 style={sectionTitle}>Barreras activas en el motor de políticas</h2>

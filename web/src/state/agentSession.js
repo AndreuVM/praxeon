@@ -622,6 +622,7 @@ export class AgentSession {
               decisionTab: detail.decision_tab,
               evidenceTab: detail.evidence_tab || current.evidenceTab,
               policyTab: detail.policy_tab || current.policyTab,
+              approvalRuleSuggestion: detail.policy_tab?.approval_rule_suggestion || current.approvalRuleSuggestion,
               receiptTab: detail.receipt_tab || current.receiptTab,
               execution_mode: detail.decision_tab.execution_mode || current.execution_mode,
               isolation: detail.decision_tab.isolation || current.isolation,
@@ -656,11 +657,12 @@ export class AgentSession {
   }
 
   async approve(decisionId, nodeId = this.state.selectedNodeId, options = null) {
+    let res = null;
     try {
       if (options && Object.keys(options).length > 0) {
-        await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator', options);
+        res = await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator', options);
       } else {
-        await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator');
+        res = await this.deps.api.confirmDecision(decisionId, true, 'Authorized from Decision Inspector', 'operator_admin', 'operator');
       }
     } catch (e) {
       // Si el servidor no registró la aprobación, la misión sigue esperando: no se muestra como aprobada
@@ -668,6 +670,7 @@ export class AgentSession {
       this.deps.notify(`No se pudo registrar la aprobación: ${e?.message || e}`);
       return false;
     }
+    const savedRule = res?.data?.saved_rule || null;
     this.batch(() => {
       this.setDecisionsMap((prev) => {
         const cur = prev[nodeId];
@@ -684,8 +687,17 @@ export class AgentSession {
       });
       this.setNodes((prev) => prev.map((n) => (n.id === nodeId ? { ...n, status: 'ALLOW' } : n)));
       this.setSession((prev) => ({ ...prev, metrics: { ...prev.metrics, allowed: prev.metrics.allowed + 1, review: Math.max(0, prev.metrics.review - 1) } }));
-      this.log('INFO', `Decisión #${decisionId} autorizada por el operador.`);
+      if (savedRule) {
+        const scopeLabel = savedRule.scope === 'workspace' ? 'este workspace' : 'este chat';
+        this.log('INFO', `Decisión #${decisionId} autorizada y recordada (${savedRule.label} en ${scopeLabel}).`);
+      } else {
+        this.log('INFO', `Decisión #${decisionId} autorizada por el operador.`);
+      }
     });
+    if (savedRule) {
+      const scopeLabel = savedRule.scope === 'workspace' ? 'este workspace' : 'este chat';
+      this.deps.notify(`No se volverá a preguntar para «${savedRule.label}» en ${scopeLabel} (revocable en Seguridad).`, { tone: 'info' });
+    }
     return true;
   }
 
