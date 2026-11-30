@@ -206,7 +206,7 @@ def _iso_from_ts(ts: float | None) -> str | None:
 
 
 class RemoteDeviceStore(SqliteStore):
-    """Almacén SQLite versionado para dispositivos emparejados, retos QR, revocaciones y estado de pausa."""
+    """Almacén SQLite versionado para dispositivos emparejados, retos QR, revocaciones, push y estado de pausa."""
 
     DEFAULT_DB_NAME = "remote_devices.db"
     BUSY_TIMEOUT_SECONDS = 5.0
@@ -256,6 +256,23 @@ class RemoteDeviceStore(SqliteStore):
         ),
         (
             "ALTER TABLE devices ADD COLUMN e2e_pub_key TEXT",
+        ),
+        (
+            """
+            CREATE TABLE IF NOT EXISTS device_push_subscriptions (
+                subscription_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                user_agent TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                last_sent_at REAL,
+                last_error TEXT
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_push_subs_device ON device_push_subscriptions (device_id)",
         ),
     )
 
@@ -435,7 +452,7 @@ class RemoteDeviceStore(SqliteStore):
                     }
                     return record, operator_token
                 except BaseException:
-                    if conn.in_transaction:
+                    if bool(conn.in_transaction):
                         conn.rollback()
                     raise
             finally:
@@ -518,6 +535,7 @@ class RemoteDeviceStore(SqliteStore):
                         """,
                         (now, device_id),
                     )
+                    conn.execute("DELETE FROM device_push_subscriptions WHERE device_id = ?", (device_id,))
                     return cur.rowcount > 0
             finally:
                 self._close_conn(conn)
@@ -535,6 +553,7 @@ class RemoteDeviceStore(SqliteStore):
                         """,
                         (now,),
                     )
+                    conn.execute("DELETE FROM device_push_subscriptions")
                     return int(cur.rowcount)
             finally:
                 self._close_conn(conn)
@@ -609,9 +628,167 @@ class RemoteDeviceStore(SqliteStore):
                     conn.commit()
                     return dict(dev)
                 except BaseException:
-                    if conn.in_transaction:
+                    if bool(conn.in_transaction):
                         conn.rollback()
                     raise
+            finally:
+                self._close_conn(conn)
+
+    def upsert_push_subscription(
+        self,
+        *,
+        subscription_id: str,
+        device_id: str,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_agent: str | None,
+        now: float,
+    ) -> dict[str, Any]:
+        """Registra o actualiza una suscripción Web Push asociada a un dispositivo remoto activo."""
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    dev = conn.execute(
+                        "SELECT device_id, revoked_at FROM devices WHERE device_id = ?",
+                        (device_id,),
+                    ).fetchone()
+                    if dev is None or dev["revoked_at"] is not None:
+                        conn.rollback()
+                        raise ValueError("Dispositivo remoto revocado o desconocido.")
+                    conn.execute(
+                        """
+                        INSERT INTO device_push_subscriptions
+                            (subscription_id, device_id, endpoint, p256dh, auth, user_agent,
+                             created_at, updated_at, last_sent_at, last_error)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                        ON CONFLICT(endpoint) DO UPDATE SET
+                            device_id = excluded.device_id,
+                            p256dh = excluded.p256dh,
+                            auth = excluded.auth,
+                            user_agent = excluded.user_agent,
+                            updated_at = excluded.updated_at,
+                            last_error = NULL
+                        """,
+                        (subscription_id, device_id, endpoint, p256dh, auth, user_agent, now, now),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT subscription_id, device_id, endpoint, p256dh, auth, user_agent,
+                               created_at, updated_at, last_sent_at, last_error
+                        FROM device_push_subscriptions
+                        WHERE endpoint = ?
+                        """,
+                        (endpoint,),
+                    ).fetchone()
+                    conn.commit()
+                    if row is None:
+                        raise ValueError("No se pudo leer la suscripción Web Push registrada.")
+                    return dict(row)
+                except BaseException:
+                    if bool(conn.in_transaction):
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_conn(conn)
+
+    def delete_push_subscription(self, *, device_id: str, endpoint: str | None = None) -> int:
+        """Elimina una suscripción concreta (o todas las del dispositivo) de `device_push_subscriptions`."""
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    if endpoint:
+                        cur = conn.execute(
+                            "DELETE FROM device_push_subscriptions WHERE device_id = ? AND endpoint = ?",
+                            (device_id, endpoint),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM device_push_subscriptions WHERE device_id = ?",
+                            (device_id,),
+                        )
+                    return int(cur.rowcount)
+            finally:
+                self._close_conn(conn)
+
+    def delete_push_subscription_by_endpoint(self, endpoint: str) -> int:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        "DELETE FROM device_push_subscriptions WHERE endpoint = ?",
+                        (endpoint,),
+                    )
+                    return int(cur.rowcount)
+            finally:
+                self._close_conn(conn)
+
+    def list_push_subscriptions(
+        self,
+        *,
+        device_id: str | None = None,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                sql = (
+                    "SELECT s.subscription_id, s.device_id, s.endpoint, s.p256dh, s.auth, "
+                    "s.user_agent, s.created_at, s.updated_at, s.last_sent_at, s.last_error "
+                    "FROM device_push_subscriptions s "
+                    "JOIN devices d ON d.device_id = s.device_id "
+                )
+                clauses: list[str] = []
+                params: list[Any] = []
+                if active_only:
+                    clauses.append("d.revoked_at IS NULL")
+                if device_id is not None:
+                    clauses.append("s.device_id = ?")
+                    params.append(device_id)
+                if clauses:
+                    sql += "WHERE " + " AND ".join(clauses) + " "
+                sql += "ORDER BY s.updated_at DESC"
+                rows = conn.execute(sql, params).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                self._close_conn(conn)
+
+    def count_push_subscriptions_by_device(self) -> dict[str, int]:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT s.device_id, COUNT(*) AS cnt
+                    FROM device_push_subscriptions s
+                    JOIN devices d ON d.device_id = s.device_id
+                    WHERE d.revoked_at IS NULL
+                    GROUP BY s.device_id
+                    """
+                ).fetchall()
+                return {str(r["device_id"]): int(r["cnt"]) for r in rows}
+            finally:
+                self._close_conn(conn)
+
+    def mark_push_delivery(self, subscription_id: str, *, sent_at: float | None = None, error: str | None = None) -> None:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    if sent_at is not None:
+                        conn.execute(
+                            "UPDATE device_push_subscriptions SET last_sent_at = ?, last_error = NULL WHERE subscription_id = ?",
+                            (sent_at, subscription_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE device_push_subscriptions SET last_error = ? WHERE subscription_id = ?",
+                            (error, subscription_id),
+                        )
             finally:
                 self._close_conn(conn)
 
@@ -637,6 +814,7 @@ class RemoteDeviceService:
         self._paused = paused_raw == "1"
         self._last_seen_cache: dict[str, float] = {}
         self._host_identity: Any | None = None
+        self._vapid_identity: tuple[Any, str] | None = None
 
     @property
     def host_id(self) -> str:
@@ -665,6 +843,36 @@ class RemoteDeviceService:
         try:
             identity = self.get_host_identity()
             return str(identity.fingerprint)
+        except ImportError:
+            return None
+
+    def get_vapid_identity(self) -> tuple[Any, str]:
+        """Devuelve (o crea de forma persistente) el par VAPID P-256 para notificaciones Web Push."""
+        with self._lock:
+            if self._vapid_identity is not None:
+                return self._vapid_identity
+        from praxeon.server.services.web_push import (
+            export_vapid_private_pem,
+            generate_vapid_keypair,
+            load_vapid_private_key,
+        )
+
+        def _create_pem() -> str:
+            priv, _pub = generate_vapid_keypair()
+            return export_vapid_private_pem(priv)
+
+        pem_str = self._store.get_or_create_meta("vapid_private_pem", _create_pem)
+        pair = load_vapid_private_key(pem_str.encode("ascii"))
+        with self._lock:
+            self._vapid_identity = pair
+        return pair
+
+    @property
+    def vapid_public_key(self) -> str | None:
+        """Clave pública VAPID en base64url (None si falta `cryptography`)."""
+        try:
+            _priv, pub_b64url = self.get_vapid_identity()
+            return pub_b64url
         except ImportError:
             return None
 
@@ -720,7 +928,7 @@ class RemoteDeviceService:
             self._paused = flag
         return flag
 
-    def _public_device(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _public_device(self, row: dict[str, Any], push_subscriptions: int = 0) -> dict[str, Any]:
         return {
             "device_id": str(row["device_id"]),
             "name": str(row["name"]),
@@ -731,6 +939,7 @@ class RemoteDeviceService:
             "revoked_at": _iso_from_ts(float(row["revoked_at"])) if row.get("revoked_at") is not None else None,
             "has_operator_key": bool(row.get("has_operator_key") or row.get("operator_key_hash")),
             "has_e2e_key": bool(row.get("e2e_pub_key")),
+            "push_subscriptions": int(push_subscriptions),
         }
 
     def start_pairing(
@@ -997,6 +1206,71 @@ class RemoteDeviceService:
             logger.debug("Token remoto inválido al intentar revocarlo", exc_info=True)
         return False
 
+    def extract_device_id_from_token(self, token: str) -> str | None:
+        """Extrae `device_id` de un JWT remoto validado criptográficamente."""
+        try:
+            payload = decode_remote_jwt_hs256(token, self._jwt_secret)
+        except ValueError:
+            return None
+        dev_id = str(payload.get("device_id") or "").strip()
+        return dev_id or None
+
+    def register_push_subscription(
+        self,
+        device_id: str,
+        *,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_agent: str | None = None,
+        allow_private_endpoints: bool = False,
+    ) -> dict[str, Any]:
+        """Valida y guarda una suscripción Web Push asociada al dispositivo móvil."""
+        from praxeon.server.services.web_push import (
+            validate_push_endpoint,
+            validate_subscription_keys,
+        )
+
+        clean_endpoint = validate_push_endpoint(endpoint, allow_private=allow_private_endpoints)
+        validate_subscription_keys(p256dh, auth)
+        clean_ua = " ".join((user_agent or "").split()).strip()[:200] or None
+        sub = self._store.upsert_push_subscription(
+            subscription_id=f"psub_{uuid.uuid4().hex[:16]}",
+            device_id=device_id,
+            endpoint=clean_endpoint,
+            p256dh=p256dh.strip(),
+            auth=auth.strip(),
+            user_agent=clean_ua,
+            now=time.time(),
+        )
+        return {
+            "subscription_id": str(sub["subscription_id"]),
+            "device_id": str(sub["device_id"]),
+            "endpoint": str(sub["endpoint"]),
+            "created_at": _iso_from_ts(float(sub["created_at"])),
+            "updated_at": _iso_from_ts(float(sub["updated_at"])),
+        }
+
+    def unregister_push_subscription(self, device_id: str, *, endpoint: str | None = None) -> int:
+        """Elimina una suscripción Web Push del dispositivo (o todas si no se indica `endpoint`)."""
+        clean_ep = endpoint.strip() if isinstance(endpoint, str) and endpoint.strip() else None
+        return self._store.delete_push_subscription(device_id=device_id, endpoint=clean_ep)
+
+    def list_active_push_subscriptions(self, *, device_id: str | None = None) -> list[dict[str, Any]]:
+        """Lista suscripciones Web Push cuyos dispositivos siguen activos (no revocados)."""
+        return self._store.list_push_subscriptions(device_id=device_id, active_only=True)
+
+    def mark_push_gone(self, endpoint: str) -> int:
+        """Elimina una suscripción caducada tras recibir 404/410 del servicio push."""
+        return self._store.delete_push_subscription_by_endpoint(endpoint)
+
+    def mark_push_result(self, subscription_id: str, *, ok: bool, error: str | None = None) -> None:
+        self._store.mark_push_delivery(
+            subscription_id,
+            sent_at=time.time() if ok else None,
+            error=None if ok else (error or "error")[:240],
+        )
+
     def verify_remote_operator_token(self, device_id: str, provided_token: str | None) -> bool:
         """Verifica la credencial de operador remoto para Full Access (D10), rechazando claves locales."""
         candidate = (provided_token or "").strip()
@@ -1030,11 +1304,18 @@ class RemoteDeviceService:
         return False
 
     def list_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
-        return [self._public_device(r) for r in self._store.list_device_rows(include_revoked=include_revoked)]
+        counts = self._store.count_push_subscriptions_by_device()
+        return [
+            self._public_device(r, push_subscriptions=counts.get(str(r["device_id"]), 0))
+            for r in self._store.list_device_rows(include_revoked=include_revoked)
+        ]
 
     def get_device(self, device_id: str) -> dict[str, Any] | None:
         row = self._store.get_device_row(device_id)
-        return self._public_device(row) if row is not None else None
+        if row is None:
+            return None
+        cnt = len(self.list_active_push_subscriptions(device_id=device_id)) if row.get("revoked_at") is None else 0
+        return self._public_device(row, push_subscriptions=cnt)
 
     def revoke_device(self, device_id: str) -> bool:
         return self._store.revoke_device(device_id, time.time())

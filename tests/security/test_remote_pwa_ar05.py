@@ -1,8 +1,8 @@
-"""Pruebas de entrega estática PWA desde FastAPI (AR-05 · RM-006).
+"""Pruebas de entrega estática PWA desde FastAPI (AR-05 · RM-006 + Web Push).
 
 Verifica que el servidor sirve `manifest.webmanifest`, los iconos PNG y `sw.js` con
 cabecera `Cache-Control: no-cache` y el tipo MIME correcto para instalabilidad PWA,
-y que `sw.js` no cachea rutas `/v1/` ni `/ws/`.
+que `sw.js` no cachea rutas `/v1/` ni `/ws/`, y que registra manejadores `push` y `notificationclick`.
 """
 
 from __future__ import annotations
@@ -39,6 +39,9 @@ def test_pwa_manifest_and_sw_assets_valid_in_public() -> None:
     assert "'/v1/'" in sw_code
     assert "'/ws/'" in sw_code
     assert "isForbiddenPath" in sw_code
+    assert "addEventListener('push'" in sw_code
+    assert "addEventListener('notificationclick'" in sw_code
+    assert "showNotification" in sw_code
 
 
 def test_fastapi_serves_pwa_manifest_and_sw_with_no_cache(monkeypatch) -> None:

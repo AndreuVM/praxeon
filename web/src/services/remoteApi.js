@@ -1,7 +1,7 @@
 /**
- * Cliente REST para acceso remoto (AR-05 · AR-06 · RM-002 / RM-006).
+ * Cliente REST para acceso remoto (AR-05 · AR-06 · RM-002 / RM-006 + Web Push móvil).
  *
- * - Emparejamiento QR/manual, cierre de sesión y parseo de códigos de emparejamiento (móvil PWA).
+ * - Emparejamiento QR/manual, cierre de sesión, notificaciones Web Push y parseo de códigos de emparejamiento (móvil PWA).
  * - Gestión de dispositivos, pausa/reanudación y auditoría (panel de escritorio local).
  */
 
@@ -151,6 +151,42 @@ export async function logoutRemoteDevice() {
     setRemoteAuthActive(false);
     clearRemoteOperatorToken();
   }
+}
+
+// ------------------------------------------------------------------ Web Push móvil
+
+export async function fetchRemotePushStatus() {
+  const res = await authFetch(`${REMOTE_BASE}/push/vapid-key`);
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}
+
+export async function subscribeRemotePush({ endpoint, keys, userAgent } = {}) {
+  const res = await authFetch(`${REMOTE_BASE}/push/subscribe`, {
+    method: 'POST',
+    body: JSON.stringify({
+      endpoint,
+      keys,
+      user_agent: userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : null),
+    }),
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}
+
+export async function unsubscribeRemotePush(endpoint = null) {
+  const res = await authFetch(`${REMOTE_BASE}/push/unsubscribe`, {
+    method: 'POST',
+    body: JSON.stringify(endpoint ? { endpoint } : {}),
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
+}
+
+export async function sendTestRemotePush() {
+  const res = await authFetch(`${REMOTE_BASE}/push/test`, { method: 'POST' });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()).data;
 }
 
 // ------------------------------------------------------------------ Gestión de escritorio (solo local)

@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
 import mimetypes
 import os
 import secrets
@@ -19,9 +20,6 @@ from praxeon.server.host_guard import HostGuardMiddleware, configured_hosts
 from praxeon.server.remote_middleware import RemoteSecurityMiddleware
 from praxeon.server.routes import api_router
 from praxeon.server.websocket import ws_router
-
-
-import logging
 
 logger = logging.getLogger("praxeon.server.app")
 
@@ -88,12 +86,26 @@ def create_app(
         connector = getattr(fastapi_app.state, "relay_connector", None)
         if connector is not None and connector.configured:
             connector.start()
+        mobile_push: Any | None = None
+        svc = getattr(fastapi_app.state, "service", None)
+        if svc is not None and getattr(svc, "event_bus", None) is not None:
+            try:
+                from praxeon.server.services.web_push import MobilePushNotifier, WebPushSender
+
+                sender = WebPushSender(svc.get_remote_device_service())
+                mobile_push = MobilePushNotifier(svc.get_remote_device_service(), sender=sender)
+                mobile_push.attach(svc.event_bus)
+                fastapi_app.state.mobile_push_sender = sender
+                fastapi_app.state.mobile_push_notifier = mobile_push
+            except ImportError:
+                logger.debug("Web Push móvil desactivado: falta la dependencia opcional 'cryptography'.")
         try:
             yield
         finally:
+            if mobile_push is not None:
+                mobile_push.close()
             if connector is not None:
                 await connector.stop()
-            svc = getattr(fastapi_app.state, "service", None)
             pool = getattr(svc, "cli_pool", None)
             if pool is not None:
                 pool.close_all()
@@ -313,4 +325,3 @@ def launch_web() -> None:
 
 if __name__ == "__main__":
     start()
-

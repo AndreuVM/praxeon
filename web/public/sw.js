@@ -1,5 +1,5 @@
 /**
- * Service Worker de PRAXEON PWA (AR-05 · RM-006).
+ * Service Worker de PRAXEON PWA (AR-05 · RM-006 + Web Push móvil).
  *
  * Invariante estricto de seguridad:
  * - JAMÁS cachea respuestas de la API (`/v1/*`), WebSockets (`/ws/*`), métricas (`/metrics`),
@@ -121,5 +121,107 @@ self.addEventListener('fetch', (event) => {
         return response;
       })
       .catch(() => caches.match(request)),
+  );
+});
+
+function parsePushPayload(event) {
+  if (!event || !event.data) return {};
+  try {
+    const parsed = event.data.json();
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    try {
+      const txt = event.data.text();
+      return txt ? { body: txt } : {};
+    } catch {
+      return {};
+    }
+  }
+}
+
+self.addEventListener('push', (event) => {
+  const payload = parsePushPayload(event);
+  const title = String(payload.title || 'PRAXEON · Confirmación requerida');
+  const body = String(payload.body || 'Una sesión espera tu aprobación humana.');
+  const tag = String(payload.tag || 'praxeon-approval');
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+  const targetUrl = String(payload.url || data.url || '/?tab=approvals');
+
+  event.waitUntil(
+    (async () => {
+      const winClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const hasFocusedClient = winClients.some((c) => c.focused && c.visibilityState === 'visible');
+      for (const client of winClients) {
+        try {
+          client.postMessage({ type: 'praxeon:push-received', payload });
+        } catch {
+          // ignorar cliente desconectado
+        }
+      }
+      if (hasFocusedClient) {
+        return;
+      }
+      const options = {
+        body,
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
+        tag,
+        renotify: true,
+        vibrate: [180, 80, 180],
+        data: {
+          url: targetUrl,
+          sessionId: data.sessionId || null,
+          nodeId: data.nodeId || null,
+          decisionId: data.decisionId || null,
+        },
+      };
+      options.requireInteraction = true;
+      await self.registration.showNotification(title, options);
+    })(),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const notif = event.notification;
+  const data = (notif && notif.data) || {};
+  const targetUrl = String(data.url || '/?tab=approvals');
+  notif?.close?.();
+
+  event.waitUntil(
+    (async () => {
+      const winClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const sameOrigin = winClients.filter((c) => {
+        try {
+          return new URL(c.url).origin === self.location.origin;
+        } catch {
+          return false;
+        }
+      });
+      if (sameOrigin.length > 0) {
+        const target = sameOrigin.find((c) => c.focused) || sameOrigin[0];
+        if (typeof target.focus === 'function') {
+          try {
+            await target.focus();
+          } catch {
+            // ignorar restricción puntual de foco
+          }
+        }
+        try {
+          target.postMessage({
+            type: 'praxeon:open-approval',
+            url: targetUrl,
+            sessionId: data.sessionId || null,
+            nodeId: data.nodeId || null,
+            decisionId: data.decisionId || null,
+          });
+        } catch {
+          // ignorar
+        }
+        return;
+      }
+      if (typeof self.clients.openWindow === 'function') {
+        await self.clients.openWindow(targetUrl);
+      }
+    })(),
   );
 });

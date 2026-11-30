@@ -1,9 +1,9 @@
-"""Rutas REST de acceso remoto: emparejamiento físico QR, gestión de dispositivos y pausa (AR-02 · RM-002).
+"""Rutas REST de acceso remoto: emparejamiento físico QR, gestión de dispositivos, push y pausa (AR-02 · RM-002).
 
 - Las operaciones de gobierno (emparejar, listar, revocar uno o todos, pausar/reanudar) exigen `require_local_operator`
   (solo el escritorio local; jamás accesibles desde un dispositivo remoto ni a través de proxy/relay).
-- Completar emparejamiento, rotar tokens y cerrar sesión del móvil se autentican con el secreto QR de un solo uso o el
-  token JWT del dispositivo (`iss == 'praxeon-remote'`).
+- Completar emparejamiento, rotar tokens, registrar Web Push y cerrar sesión del móvil se autentican con el secreto QR de
+  un solo uso o el token JWT del dispositivo (`iss == 'praxeon-remote'`).
 - Al revocar un dispositivo, revocar todos o pausar el acceso remoto se cierran de inmediato los WebSockets remotos activos.
 """
 
@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field
 from praxeon.server.auth_deps import (
     INVALID_CREDENTIALS,
     REMOTE_PAUSED_DETAIL,
+    get_current_tenant,
+    get_remote_context,
     get_remote_device_service,
     get_remote_security_guard,
     require_local_operator,
@@ -28,6 +30,7 @@ from praxeon.server.services.remote_devices import (
     DEFAULT_PAIRING_TTL_SECONDS,
     MAX_PAIRING_TTL_SECONDS,
     MIN_PAIRING_TTL_SECONDS,
+    RemoteDeviceContext,
     RemoteDeviceService,
     RemoteScope,
     RemoteTokenPair,
@@ -79,6 +82,21 @@ class RemoteLogoutRequest(BaseModel):
     refresh_token: str | None = Field(default=None, description="Refresh token opcional a revocar al cerrar sesión")
 
 
+class PushKeysPayload(BaseModel):
+    p256dh: str = Field(..., min_length=1, max_length=256)
+    auth: str = Field(..., min_length=1, max_length=128)
+
+
+class PushSubscribeRequest(BaseModel):
+    endpoint: str = Field(..., min_length=1, max_length=2048)
+    keys: PushKeysPayload
+    user_agent: str | None = Field(default=None, max_length=200)
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str | None = Field(default=None, max_length=2048)
+
+
 def _is_secure_request(request: Request) -> bool:
     forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     return request.url.scheme == "https" or forwarded == "https"
@@ -116,6 +134,30 @@ def _relay_connector(request: Request | None) -> Any | None:
     app = getattr(request, "app", None)
     state = getattr(app, "state", None)
     return getattr(state, "relay_connector", None)
+
+
+def _resolve_remote_device(request: Request, tenant: TenantContext) -> RemoteDeviceContext | None:
+    ctx = get_remote_context(request)
+    if isinstance(ctx, RemoteDeviceContext):
+        return ctx
+    meta_ctx = tenant.metadata.get("remote_context")
+    return meta_ctx if isinstance(meta_ctx, RemoteDeviceContext) else None
+
+
+def _require_paired_remote_device(
+    request: Request,
+    tenant: TenantContext,
+    remote_devices: RemoteDeviceService,
+) -> RemoteDeviceContext:
+    if remote_devices.is_paused:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
+    ctx = _resolve_remote_device(request, tenant)
+    if ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Las suscripciones Web Push móviles requieren un dispositivo remoto emparejado.",
+        )
+    return ctx
 
 
 @router.get("/status", response_model=APIResponse[dict[str, Any]])
@@ -235,7 +277,7 @@ def refresh_remote_token(
         )
 
     cookie_token = praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
-    token = (req.refresh_token if req and req.refresh_token else None) or cookie_token
+    token = (req.refresh_token.strip() if req and req.refresh_token else None) or cookie_token
     if not token:
         remote_guard.record_auth(client_key, success=False)
         raise HTTPException(
@@ -267,7 +309,7 @@ def logout_remote_device(
     authorization: str | None = Header(None, alias="Authorization"),
     remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
 ) -> APIResponse[dict[str, Any]]:
-    """Revoca los tokens activos del dispositivo móvil y limpia sus cookies."""
+    """Revoca los tokens activos del dispositivo móvil, limpia cookies y borra sus suscripciones Web Push."""
     access = praxeon_access_token if isinstance(praxeon_access_token, str) else None
     if not access and isinstance(authorization, str) and authorization.startswith("Bearer "):
         access = authorization[7:].strip()
@@ -275,13 +317,134 @@ def logout_remote_device(
         praxeon_refresh_token if isinstance(praxeon_refresh_token, str) else None
     )
 
+    device_id = (
+        (remote_devices.extract_device_id_from_token(access) if access else None)
+        or (remote_devices.extract_device_id_from_token(refresh) if refresh else None)
+    )
     revoked_any = False
     if access:
         revoked_any = remote_devices.revoke_device_token(access) or revoked_any
     if refresh:
         revoked_any = remote_devices.revoke_device_token(refresh) or revoked_any
+    if device_id and revoked_any:
+        remote_devices.unregister_push_subscription(device_id)
     _clear_remote_cookies(response)
     return APIResponse(data={"logged_out": True, "revoked": revoked_any})
+
+
+@router.get("/push/vapid-key", response_model=APIResponse[dict[str, Any]])
+def get_remote_push_vapid_key(
+    request: Request,
+    tenant: TenantContext = Depends(get_current_tenant),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Devuelve la clave pública VAPID y el estado de suscripción push del dispositivo actual."""
+    ctx = _resolve_remote_device(request, tenant)
+    if ctx is not None and remote_devices.is_paused:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=REMOTE_PAUSED_DETAIL)
+    pub_key = remote_devices.vapid_public_key
+    subs = remote_devices.list_active_push_subscriptions(device_id=ctx.device_id) if ctx is not None else []
+    return APIResponse(
+        data={
+            "enabled": bool(pub_key),
+            "public_key": pub_key,
+            "subscribed": len(subs) > 0,
+            "subscription_count": len(subs),
+        }
+    )
+
+
+@router.post("/push/subscribe", response_model=APIResponse[dict[str, Any]])
+def subscribe_remote_push(
+    req: PushSubscribeRequest,
+    request: Request,
+    tenant: TenantContext = Depends(get_current_tenant),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Registra la suscripción Web Push del navegador móvil para avisos del sistema."""
+    ctx = _require_paired_remote_device(request, tenant, remote_devices)
+    if remote_devices.vapid_public_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Notificaciones Web Push no disponibles (falta la dependencia opcional 'cryptography').",
+        )
+    try:
+        saved = remote_devices.register_push_subscription(
+            ctx.device_id,
+            endpoint=req.endpoint,
+            p256dh=req.keys.p256dh,
+            auth=req.keys.auth,
+            user_agent=req.user_agent or request.headers.get("user-agent"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return APIResponse(data={**saved, "subscribed": True})
+
+
+@router.post("/push/unsubscribe", response_model=APIResponse[dict[str, Any]])
+@router.delete("/push/subscribe", response_model=APIResponse[dict[str, Any]])
+def unsubscribe_remote_push(
+    request: Request,
+    req: PushUnsubscribeRequest | None = None,
+    endpoint: str | None = Query(default=None, max_length=2048),
+    tenant: TenantContext = Depends(get_current_tenant),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Elimina una o todas las suscripciones Web Push del dispositivo autenticado."""
+    ctx = _require_paired_remote_device(request, tenant, remote_devices)
+    target_ep = (req.endpoint if req and req.endpoint else endpoint) or None
+    removed = remote_devices.unregister_push_subscription(ctx.device_id, endpoint=target_ep)
+    return APIResponse(data={"unsubscribed": True, "removed": removed})
+
+
+@router.post("/push/test", response_model=APIResponse[dict[str, Any]])
+def send_test_remote_push(
+    request: Request,
+    tenant: TenantContext = Depends(get_current_tenant),
+    remote_devices: RemoteDeviceService = Depends(get_remote_device_service),
+) -> APIResponse[dict[str, Any]]:
+    """Envía una notificación Web Push de prueba al dispositivo remoto que la solicita."""
+    ctx = _require_paired_remote_device(request, tenant, remote_devices)
+    subs = remote_devices.list_active_push_subscriptions(device_id=ctx.device_id)
+    if not subs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Este dispositivo no tiene ninguna suscripción Web Push registrada.",
+        )
+    try:
+        from praxeon.server.services.web_push import WebPushSender
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Notificaciones Web Push no disponibles (falta 'cryptography').",
+        ) from exc
+
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    sender = getattr(app_state, "mobile_push_sender", None) or WebPushSender(remote_devices)
+    results = sender.send_to_device(
+        ctx.device_id,
+        {
+            "title": "PRAXEON · Notificaciones activas",
+            "body": "Cuando una sesión pida confirmación humana recibirás un aviso aquí.",
+            "tag": f"praxeon-test-{ctx.device_id}",
+            "url": "/?tab=approvals",
+            "data": {"kind": "push.test", "url": "/?tab=approvals"},
+        },
+    )
+    sent = sum(1 for r in results if r.ok)
+    gone = sum(1 for r in results if r.gone)
+    failed = len(results) - sent
+    return APIResponse(
+        data={
+            "sent": sent,
+            "failed": failed,
+            "gone": gone,
+            "results": [
+                {"status_code": r.status_code, "ok": r.ok, "gone": r.gone, "error": r.error}
+                for r in results
+            ],
+        }
+    )
 
 
 @router.get("/devices", response_model=APIResponse[list[dict[str, Any]]])

@@ -6,7 +6,7 @@ La interfaz móvil es una **PWA instalable** servida por tu propio equipo con cu
 
 ## Qué puedes hacer desde el móvil (y qué queda bloqueado)
 
-- **Permitido (según alcance del dispositivo):** consultar todos los workspaces conocidos del escritorio sin cambiar el workspace activo local, abrir sesiones en curso o pasadas, enviar mensajes y lanzar misiones con la misma configuración (proveedor, modelo, supervisor, flujo, adjuntos y modo de ejecución), pausar/detener misiones y aprobar o vetar decisiones y nodos de workflow.
+- **Permitido (según alcance del dispositivo):** consultar todos los workspaces conocidos del escritorio sin cambiar el workspace activo local, abrir sesiones en curso o pasadas, enviar mensajes y lanzar misiones con la misma configuración (proveedor, modelo, supervisor, flujo, adjuntos y modo de ejecución), pausar/detener misiones, recibir notificaciones del sistema cuando se solicite confirmación humana y aprobar o vetar decisiones y nodos de workflow.
 - **Siempre bloqueado desde remoto (`403`):** explorar el disco del host (`/v1/workspace/browse`), leer/editar archivos arbitrarios, cambiar el workspace del escritorio (`PUT /v1/workspace`), gestionar servidores MCP/skills, modificar ajustes del host, borrar sesiones o administrar dispositivos remotos.
 - **Sin caché de datos privados:** el Service Worker (`sw.js`) solo cachea los recursos estáticos de la interfaz y jamás almacena respuestas de `/v1/*` ni `/ws/*`.
 
@@ -124,13 +124,25 @@ El emparejamiento exige estar físicamente frente al escritorio: el código QR e
 
 ---
 
-## Paso 3. Instalar como app en la pantalla de inicio (PWA)
+## Paso 3. Instalar como app en la pantalla de inicio (PWA) y activar notificaciones
 
 Una vez dentro de PRAXEON en el navegador móvil:
 - **Android (Chrome):** menú `⋮` → **Instalar aplicación** (o *Añadir a pantalla de inicio*).
-- **iOS (Safari):** botón **Compartir** → **Añadir a pantalla de inicio**.
+- **iOS (Safari):** botón **Compartir** → **Añadir a pantalla de inicio** (obligatorio en iOS 16.4+ para habilitar Web Push).
 
 Al abrirla desde el icono se ejecuta a pantalla completa con barra de pestañas inferior y reconexión automática al recuperar cobertura o volver de segundo plano.
+
+### Notificaciones del sistema en segundo plano (Web Push)
+
+Para enterarte aunque estés fuera de la app o con la pantalla bloqueada:
+
+1. Pulsa **Activar** en el aviso inicial o toca el icono de la campana en la cabecera de la PWA móvil y concede el permiso del navegador.
+2. Puedes verificar la entrega al instante con **Probar notificación**.
+3. Cuando PRAXEON pida confirmación humana (decisión en `REVIEW`, confirmación por paso o nodo de workflow), el servidor envía un aviso **Web Push** cifrado extremo a extremo con RFC 8291 (`aes128gcm`) y firmado con VAPID (`ES256`, usando `cryptography` de `praxeon[remote]`).
+   - **Privacidad:** el mensaje push nunca incluye tokens, rutas locales ni comandos completos; solo indica el aviso y un enlace directo a `Aprobaciones`.
+   - **Al tocar la notificación:** Android/iOS abre o enfoca la PWA directamente en la pestaña **Aprobaciones** de esa sesión.
+   - **Limpieza automática:** al revocar un dispositivo, cerrar sesión en el móvil o recibir `404/410` del servicio push, su suscripción se elimina de `remote_devices.db`. Si el acceso remoto está pausado desde el escritorio, no se envían notificaciones push.
+   - *(Requisito de red del PC: el equipo anfitrión necesita salida HTTPS hacia el servicio push del navegador del teléfono —por ejemplo FCM en Android o APNs Web Push en Safari—, además del túnel/VPN).* 
 
 ---
 
@@ -162,6 +174,7 @@ Si cuentas con un VPS propio con Docker y dominio HTTPS, PRAXEON incluye un rela
 | `400 Invalid host header` | El dominio del túnel no está en `PRAXEON_ALLOWED_HOSTS` | Reinicia PRAXEON con `PRAXEON_ALLOWED_HOSTS="127.0.0.1,localhost,<tu-dominio>"`. |
 | Con Tailscale no carga nada en el móvil | Falta `tailscale serve`, falta activar HTTPS Certificates o el puerto no coincide con `praxeon app` | Comprueba **DNS → HTTPS Certificates** en Tailscale, revisa `.praxeon_cache/desktop.json` para ver el puerto real de `praxeon app` y ejecuta `tailscale serve --bg <puerto>`. |
 | `426 Upgrade Required` | `PRAXEON_REQUIRE_TLS=1` está activo pero el proxy no envía `X-Forwarded-Proto: https` | Termina TLS con Tailscale Serve, Cloudflare Tunnel o Caddy (`header_up X-Forwarded-Proto https`). |
+| Tras intentar activar notificaciones no llegan avisos al teléfono | Faltan permisos, en iOS no se instaló en pantalla de inicio o falta `praxeon[remote]` (`cryptography`) | Abre el icono instalado (en iOS), activa permisos en la campana y verifica `Probar notificación`. |
 | Tras actualizar PRAXEON la interfaz móvil se ve desactualizada | Falta recompilar `web/dist` o el navegador conserva la vista abierta | Ejecuta `cd web && npm run build` y recarga la página en el teléfono. |
 
 Para el modelo de amenazas completo y las garantías criptográficas, consulta [SECURITY.md](../SECURITY.md) y [FULL_ACCESS_POLICY.md](FULL_ACCESS_POLICY.md).

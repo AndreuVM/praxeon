@@ -17,6 +17,7 @@ import { pendingApprovals } from '../../utils/approvals';
 import { buildCascadeDecisionModel } from '../../utils/cascadeConfig';
 import { rebuildChatFromSession } from '../../utils/chatFromEvents';
 import { chatRegistry, loadChatConfig, persistChatConfig } from '../../utils/chatStore';
+import { approvalNotificationTag, closeApprovalNotifications } from '../../utils/mobileNotifications';
 import {
   extractPendingWorkflowActions,
   isDecisionFullAccess,
@@ -30,6 +31,8 @@ import RemoteWorkspacesTab from './RemoteWorkspacesTab';
 import RemoteSessionsTab from './RemoteSessionsTab';
 import RemoteChatTab from './RemoteChatTab';
 import RemoteApprovalsTab from './RemoteApprovalsTab';
+import { RemotePushBell, RemotePushPanel, RemotePushPromptBanner } from './RemotePushControls';
+import useRemotePush from './useRemotePush';
 
 const MOBILE_WS_SESSION_KEY = 'praxeon_mobile_workspace';
 
@@ -53,16 +56,17 @@ function saveWorkspacePath(path) {
 }
 
 /**
- * PWA móvil instalable de PRAXEON (AR-05 · RM-006).
+ * PWA móvil instalable de PRAXEON (AR-05 · RM-006 + Web Push móvil).
  * - Un único panel visible a la vez: Workspaces · Sesiones · Chat · Aprobaciones.
  * - Reutiliza `AgentSession` + `useAgentSession` (FE-007) para streaming WS y gap recovery.
  * - Cumple D7 y D10: sin exploración de disco del host, sin mutación del workspace del escritorio,
  *   con paridad completa de misiones (incluido Full Access protegido en alcance `total`).
  */
 export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
-  const scope = authMe?.remote_scope || (authMe?.remote ? 'ver' : 'total');
+  const isRemoteDevice = authMe?.remote === true;
+  const scope = authMe?.remote_scope || (isRemoteDevice ? 'ver' : 'total');
   const caps = useMemo(() => scopeCapabilities(scope), [scope]);
-  const deviceName = authMe?.device_name || (authMe?.remote ? 'Dispositivo móvil' : 'Vista móvil');
+  const deviceName = authMe?.device_name || (isRemoteDevice ? 'Dispositivo móvil' : 'Vista móvil');
 
   const [tab, setTab] = useState('workspaces');
   const [workspaces, setWorkspaces] = useState([]);
@@ -77,10 +81,13 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   const [detailSheet, setDetailSheet] = useState(null); // null | 'step' | 'events'
   const [operatorToken, setOperatorToken] = useState(() => api.getRemoteOperatorToken() || '');
 
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
   const sessionsListRef = useRef([]);
   sessionsListRef.current = sessionsList;
   const chatsRef = useRef(null);
   if (!chatsRef.current) chatsRef.current = chatRegistry();
+  const onRuntimeEventRef = useRef(null);
 
   // Instancia única de AgentSession compartida entre pestañas (reutilizando FE-007)
   const agentRef = useRef(null);
@@ -106,6 +113,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
           if (status === 'paused') setPausedBanner(true);
           if (status === 'revoked') setRevokedState(true);
         },
+        onEvent: (ev) => onRuntimeEventRef.current?.(ev),
         onConfigChange: (cfg) => persistChatConfig(cfg),
       },
       { config: loadChatConfig() },
@@ -141,6 +149,56 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
     setOperatorToken(val);
     api.setRemoteOperatorToken(val);
   }, []);
+
+  const recoverConnection = useCallback(async () => {
+    if (revokedState) return;
+    const res = await api.fetchMe();
+    if (res.ok) {
+      setPausedBanner(false);
+      // Recuperación de huecos (gap recovery) por REST antes/junto con la reconexión WS
+      const st = agent.getState();
+      const sid = st.session?.sessionId;
+      if (sid && sid !== 'ready') {
+        try {
+          const missed = await api.fetchEvents(sid, 1, 200, st.maxSeq || 0);
+          const list = missed?.data?.events || [];
+          for (const ev of list) {
+            agent.onMessage({ ['action']: 'event', data: ev });
+          }
+        } catch {
+          // el stream WS completará la sincronización con after_sequence
+        }
+      }
+      agent.stream?.reconnectNow?.();
+    } else if (res.status === 503) {
+      setPausedBanner(true);
+    } else if (res.status === 401) {
+      setRevokedState(true);
+    }
+  }, [agent, revokedState]);
+
+  const {
+    pushState,
+    pushPanelOpen,
+    setPushPanelOpen,
+    showPromptBanner,
+    enablePush,
+    disablePush,
+    testPush,
+    cleanupPushOnLogout,
+    dismissPromptBanner,
+    handleRuntimeEvent,
+  } = useRemotePush({
+    isRemoteDevice,
+    agent,
+    tabRef,
+    setTab,
+    setDetailSheet,
+    recoverConnection,
+    notify,
+  });
+
+  onRuntimeEventRef.current = handleRuntimeEvent;
 
   const loadKnownWorkspaces = useCallback(async () => {
     setWsLoading(true);
@@ -194,34 +252,6 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   useEffect(() => {
     const onPausedEvent = () => setPausedBanner(true);
     const onRevokedEvent = () => setRevokedState(true);
-
-    const recoverConnection = async () => {
-      if (revokedState) return;
-      const res = await api.fetchMe();
-      if (res.ok) {
-        setPausedBanner(false);
-        // Recuperación de huecos (gap recovery) por REST antes/junto con la reconexión WS
-        const st = agent.getState();
-        const sid = st.session?.sessionId;
-        if (sid && sid !== 'ready') {
-          try {
-            const missed = await api.fetchEvents(sid, 1, 200, st.maxSeq || 0);
-            const list = missed?.data?.events || [];
-            for (const ev of list) {
-              agent.onMessage({ action: 'event', data: ev });
-            }
-          } catch {
-            // el stream WS completará la sincronización con after_sequence
-          }
-        }
-        agent.stream?.reconnectNow?.();
-      } else if (res.status === 503) {
-        setPausedBanner(true);
-      } else if (res.status === 401) {
-        setRevokedState(true);
-      }
-    };
-
     const onVisibility = () => {
       if (document.visibilityState === 'visible') recoverConnection();
     };
@@ -239,7 +269,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [agent, revokedState]);
+  }, [recoverConnection]);
 
   const handleSelectWorkspace = (ws) => {
     setSelectedWsPath(ws.path);
@@ -258,6 +288,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   };
 
   const handleLogout = async () => {
+    await cleanupPushOnLogout();
     await logoutRemoteDevice();
     saveWorkspacePath('');
     onLoggedOut?.();
@@ -291,22 +322,28 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
 
   const handleApproveDecision = async (item, options) => {
     const ok = await agent.approve(item.decisionId, item.nodeId, options);
-    if (ok) notify('Decisión aprobada.', { tone: 'info' });
+    if (ok) {
+      closeApprovalNotifications(approvalNotificationTag({ sessionId: session?.sessionId, nodeId: item.nodeId, decisionId: item.decisionId }));
+      notify('Decisión aprobada.', { tone: 'info' });
+    }
   };
 
   const handleRejectDecision = async (item, reason) => {
     await agent.reject(item.decisionId, reason, item.nodeId);
+    closeApprovalNotifications(approvalNotificationTag({ sessionId: session?.sessionId, nodeId: item.nodeId, decisionId: item.decisionId }));
     notify('Decisión rechazada.', { tone: 'info' });
   };
 
   const handleApproveWorkflowNode = async (executionId, nodeId, approved, comment, options) => {
     await api.approveExecutionNode(executionId, nodeId, approved, comment, options || {});
+    closeApprovalNotifications(approvalNotificationTag({ sessionId: session?.sessionId, nodeId }));
     notify(approved ? 'Nodo de workflow aprobado.' : 'Nodo de workflow rechazado.', { tone: 'info' });
   };
 
-  const handleResolveFailedNode = async (executionId, nodeId, action, options) => {
-    await api.resolveFailedNode(executionId, nodeId, action, options || {});
-    notify(`Resolución enviada: ${action}.`, { tone: 'info' });
+  const handleResolveFailedNode = async (executionId, nodeId, actionName, options) => {
+    await api.resolveFailedNode(executionId, nodeId, actionName, options || {});
+    closeApprovalNotifications(approvalNotificationTag({ sessionId: session?.sessionId, nodeId }));
+    notify(`Resolución enviada: ${actionName}.`, { tone: 'info' });
   };
 
   const selectedDecision =
@@ -370,6 +407,12 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
           </span>
         </div>
 
+        <RemotePushBell
+          isRemoteDevice={isRemoteDevice}
+          pushState={pushState}
+          onToggle={() => setPushPanelOpen((v) => !v)}
+        />
+
         <button
           type="button"
           className="btn-icon"
@@ -391,6 +434,23 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
           </button>
         </div>
       )}
+
+      <RemotePushPromptBanner
+        visible={showPromptBanner}
+        busy={pushState.busy}
+        onEnable={enablePush}
+        onDismiss={dismissPromptBanner}
+      />
+
+      <RemotePushPanel
+        open={pushPanelOpen}
+        isRemoteDevice={isRemoteDevice}
+        pushState={pushState}
+        onClose={() => setPushPanelOpen(false)}
+        onEnable={enablePush}
+        onDisable={disablePush}
+        onTest={testPush}
+      />
 
       {/* Un único panel activo a la vez */}
       <main className="remote-main">

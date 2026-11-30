@@ -759,6 +759,11 @@ export default function RemoteAccessPanel() {
                       <span className="badge" style={{ color: cap.tone, borderColor: cap.tone }}>
                         {cap.shortLabel}
                       </span>
+                      {(dev.push_subscriptions || 0) > 0 && (
+                        <span className="badge" style={{ color: 'var(--ok)', borderColor: 'color-mix(in srgb, var(--ok) 45%, transparent)' }}>
+                          Push activo
+                        </span>
+                      )}
                       {dev.has_operator_key && (
                         <span className="badge" style={{ color: 'var(--bad)', borderColor: 'var(--bad)' }}>
                           Token operador Full Access
