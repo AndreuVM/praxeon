@@ -71,6 +71,10 @@ class EventType(str, Enum):
     REASONING_RECORDED = "reasoning.recorded"
     # RM-002 / D10: un dispositivo remoto con alcance `total` inicia, escribe o confirma en una sesión Full Access
     REMOTE_FULL_ACCESS_ACTIVITY = "remote.full_access_activity"
+    # Praxis (RQ-011): ciclo de vida de bots programables supervisados
+    PRAXIS_RUN_STARTED = "praxis.run_started"
+    PRAXIS_RUN_COMPLETED = "praxis.run_completed"
+    PRAXIS_RUN_FAILED = "praxis.run_failed"
 
 
 class RuntimeEvent(BaseModel):

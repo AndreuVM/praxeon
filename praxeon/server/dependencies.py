@@ -159,6 +159,10 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         self.cli_pool = c.cli_pool
         self.approval_rules = c.approval_rules
         self.model_catalog = c.model_catalog
+        self.praxis_store = c.praxis_store
+        self.praxis_scheduler = c.praxis_scheduler
+        self.praxis_tools = c.praxis_tools
+        self.praxis_scheduler.bind_runtime(self)
 
         # Servicios de dominio
         self.auth_service = c.auth_service

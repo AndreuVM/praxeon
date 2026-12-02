@@ -6,7 +6,10 @@ import RemotePairingView from './RemotePairingView';
 import RemoteSessionsTab from './RemoteSessionsTab';
 import RemoteChatTab from './RemoteChatTab';
 import RemoteApprovalsTab from './RemoteApprovalsTab';
+import RemotePraxisTab from './RemotePraxisTab';
 import ApprovalPopup from '../ApprovalPopup';
+import PraxisView from '../views/PraxisView';
+import { NAV_ITEMS } from '../Rail';
 import { scopeCapabilities } from '../../utils/remotePolicy';
 
 describe('RemoteApp y vistas móviles — smoke tests de renderizado', () => {
@@ -126,5 +129,19 @@ describe('RemoteApp y vistas móviles — smoke tests de renderizado', () => {
     );
     expect(popupIneligible).not.toContain('Siempre en este workspace');
     expect(popupIneligible).toContain('Confirmación obligatoria cada vez');
+
+    expect(NAV_ITEMS.some((i) => i.id === 'praxis')).toBe(true);
+    const praxisViewHtml = renderToString(React.createElement(PraxisView, { workspace: { path: '/ws/demo', name: 'demo' } }));
+    expect(praxisViewHtml).toContain('Praxis');
+    expect(praxisViewHtml).toContain('Nuevo Praxis');
+
+    const remotePraxisHtml = renderToString(
+      React.createElement(RemotePraxisTab, {
+        selectedWorkspace: { path: '/ws/demo', name: 'demo' },
+        caps,
+      }),
+    );
+    expect(remotePraxisHtml).toContain('Praxis');
+    expect(remotePraxisHtml).toContain('Nuevo');
   });
 });

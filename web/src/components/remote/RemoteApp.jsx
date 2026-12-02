@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CalendarClock,
   FolderOpen,
   History,
   LogOut,
@@ -31,6 +32,7 @@ import RemoteWorkspacesTab from './RemoteWorkspacesTab';
 import RemoteSessionsTab from './RemoteSessionsTab';
 import RemoteChatTab from './RemoteChatTab';
 import RemoteApprovalsTab from './RemoteApprovalsTab';
+import RemotePraxisTab from './RemotePraxisTab';
 import { RemotePushBell, RemotePushPanel, RemotePushPromptBanner } from './RemotePushControls';
 import useRemotePush from './useRemotePush';
 
@@ -68,7 +70,13 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
   const caps = useMemo(() => scopeCapabilities(scope), [scope]);
   const deviceName = authMe?.device_name || (isRemoteDevice ? 'Dispositivo móvil' : 'Vista móvil');
 
-  const [tab, setTab] = useState('workspaces');
+  const [tab, setTab] = useState(() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('tab');
+      if (['workspaces', 'sessions', 'chat', 'praxis', 'approvals'].includes(raw)) return raw;
+    } catch { /* entorno SSR sin window */ }
+    return 'workspaces';
+  });
   const [workspaces, setWorkspaces] = useState([]);
   const [wsLoading, setWsLoading] = useState(true);
   const [wsError, setWsError] = useState('');
@@ -510,6 +518,15 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
           />
         )}
 
+        {tab === 'praxis' && (
+          <RemotePraxisTab
+            selectedWorkspace={selectedWorkspace}
+            caps={caps}
+            operatorToken={operatorToken}
+            onSelectSession={(sid) => handleSelectSession({ session_id: sid })}
+          />
+        )}
+
         {tab === 'approvals' && (
           <RemoteApprovalsTab
             pendingDecisions={pendingDecisions}
@@ -531,7 +548,7 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
         )}
       </main>
 
-      {/* Navegación inferior con 4 pestañas */}
+      {/* Navegación inferior con 5 pestañas */}
       <nav className="remote-tabbar" aria-label="Navegación móvil de PRAXEON">
         <button type="button" className={`remote-tab-btn ${tab === 'workspaces' ? 'is-active' : ''}`} onClick={() => setTab('workspaces')}>
           <FolderOpen size={18} />
@@ -544,6 +561,10 @@ export default function RemoteApp({ authMe, onLoggedOut, onRevoked }) {
         <button type="button" className={`remote-tab-btn ${tab === 'chat' ? 'is-active' : ''}`} onClick={() => setTab('chat')}>
           <MessageSquare size={18} />
           <span>Chat</span>
+        </button>
+        <button type="button" className={`remote-tab-btn ${tab === 'praxis' ? 'is-active' : ''}`} onClick={() => setTab('praxis')}>
+          <CalendarClock size={18} />
+          <span>Praxis</span>
         </button>
         <button type="button" className={`remote-tab-btn ${tab === 'approvals' ? 'is-active' : ''}`} onClick={() => setTab('approvals')}>
           <span style={{ position: 'relative', display: 'inline-flex' }}>

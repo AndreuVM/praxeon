@@ -102,9 +102,15 @@ def create_app(
         if svc is not None and getattr(svc, "model_catalog", None) is not None:
             if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PRAXEON_DISABLE_MODEL_AUTOREFRESH", "").strip() not in ("1", "true", "yes"):
                 svc.model_catalog.refresh_all_async(force=False)
+        praxis_sched = getattr(svc, "praxis_scheduler", None) if svc is not None else None
+        if praxis_sched is not None:
+            if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PRAXEON_DISABLE_PRAXIS_SCHEDULER", "").strip() not in ("1", "true", "yes"):
+                praxis_sched.start()
         try:
             yield
         finally:
+            if praxis_sched is not None:
+                praxis_sched.stop()
             if mobile_push is not None:
                 mobile_push.close()
             if connector is not None:

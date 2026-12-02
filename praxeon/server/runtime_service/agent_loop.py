@@ -228,10 +228,16 @@ def build_loop_system_prompt(
         mcp.ensure_started()
         return str(mcp.prompt_section(tool_filter) or "")
 
+    is_praxis_origin = bool(mission.get("origin") == "praxis" or mission.get("praxis_bot_id"))
     sections = (
         ("mcp", mcp_section, "No se pudieron preparar las herramientas MCP: %s"),
         ("web", lambda web: str(web.prompt_section(tool_filter) or ""), "No se pudieron preparar las herramientas web: %s"),
         ("skills", lambda skills: str(skills.prompt_section(ws_root) or ""), "No se pudieron preparar las skills: %s"),
+        (
+            "praxis_tools",
+            lambda pt: str(pt.prompt_section(tool_filter, is_praxis_session=is_praxis_origin) or ""),
+            "No se pudieron preparar las herramientas Praxis: %s",
+        ),
     )
     for attr, render, warning in sections:
         provider = getattr(runtime, attr, None)
@@ -1052,6 +1058,26 @@ class SuperviseAndExecuteStep(Step[LoopContext]):
             except Exception as ex:  # noqa: BLE001 - frontera de ejecución en Full Access: el fallo queda como observación del paso
                 ctx.obs_output = f"Error en ejecución Full Access: {ex}"
                 ctx.executed_successfully = False
+            return
+
+        if str(mission.get("review_policy") or "").strip().lower() == "strict_preapproved":
+            # Bot Praxis en modo estricto: cualquier acción REVIEW no cubierta por una regla del workspace se rechaza al instante.
+            try:
+                runtime.confirm_decision(
+                    decision_id=resp.decision_id,
+                    approved=False,
+                    reason="Bloqueada por política estricta del bot Praxis (solo acciones preaprobadas en el workspace).",
+                    actor="praxis_strict_policy",
+                    operator_id="praxis_strict_policy",
+                    role="operator",
+                )
+            except Exception as ex:  # noqa: BLE001 - best-effort: el paso queda rechazado igualmente
+                logger.debug("Error cerrando decisión REVIEW en modo estricto Praxis: %s", ex)
+            ctx.human_rejected = True
+            ctx.obs_output = (
+                "Acción rechazada automáticamente por política estricta del bot Praxis: "
+                "solo se permiten acciones de lectura o preaprobadas en este workspace."
+            )
             return
 
         decision = runtime._await_human_decision(resp.decision_id, mission)

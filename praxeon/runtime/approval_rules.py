@@ -447,6 +447,16 @@ def extract_approval_signature(
                 )
 
     # 3. Herramientas estructuradas (write_to_file, edit_file, herramientas MCP `mcp__*`, etc.)
+    if tool_low in ("praxis_create", "praxis_update", "praxis_pause", "praxis_run_now"):
+        return ApprovalSignature(
+            pattern="",
+            label=clean_tool,
+            tool=clean_tool,
+            subcommands=(),
+            max_risk_level=risk_level,
+            eligible=False,
+            ineligible_reason="La creación o gestión de bots Praxis exige confirmación humana cada vez.",
+        )
     is_mcp = clean_tool.startswith("mcp__") or str(tool_source or "").startswith("mcp:")
     label = f"MCP · {clean_tool}" if is_mcp else clean_tool
     return ApprovalSignature(

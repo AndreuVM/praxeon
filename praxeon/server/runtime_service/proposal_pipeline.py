@@ -549,7 +549,16 @@ class ResolveStatusStep(Step[ProposalContext]):
             session_meta = ctx.state.metadata
 
         ctx.requires_confirmation = decision.requires_confirmation
-        if decision.status == DecisionStatus.BLOCK or decision.risk.level == RiskLevel.CRITICAL or ctx.risk_assessment.level == RiskLevel.CRITICAL:
+        tool_call = ctx.built_action().tool_call
+        tool_name = (tool_call.tool_name if tool_call else None) or ""
+        is_praxis_origin = bool(session_meta.get("origin") == "praxis" or session_meta.get("praxis_bot_id"))
+        extra_reasons: list[str] = []
+        if is_praxis_origin and tool_name.lower() in ("praxis_create", "praxis_update", "praxis_pause", "praxis_run_now"):
+            # Barrera anti-recursión: un bot Praxis en ejecución jamás puede crear ni modificar otros bots Praxis
+            ctx.status = ctx.policy_decision = "BLOCK"
+            ctx.requires_confirmation = False
+            extra_reasons.append("PRAXIS_RECURSION_FORBIDDEN")
+        elif decision.status == DecisionStatus.BLOCK or decision.risk.level == RiskLevel.CRITICAL or ctx.risk_assessment.level == RiskLevel.CRITICAL:
             ctx.status = ctx.policy_decision = "BLOCK"
             ctx.requires_confirmation = False
         elif decision.status == DecisionStatus.REPLAN:
@@ -562,7 +571,7 @@ class ResolveStatusStep(Step[ProposalContext]):
 
         ctx.policy_dto = PolicyDTO(
             decision=ctx.policy_decision,
-            reason_codes=list(decision.reason_codes) + ([ctx.preauthorized_reason] if ctx.preauthorized_reason else []),
+            reason_codes=list(decision.reason_codes) + extra_reasons + ([ctx.preauthorized_reason] if ctx.preauthorized_reason else []),
             requires_confirmation=ctx.requires_confirmation,
         )
         ctx.emit(

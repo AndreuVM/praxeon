@@ -24,6 +24,7 @@ from praxeon.config import PraxeonConfig, default_config, resolve_cache_dir
 from praxeon.context.manager import ContextManager
 from praxeon.integrations.mcp_client import McpConfigStore, McpManager
 from praxeon.model_catalog import ModelCatalogService
+from praxeon.praxis import PraxisScheduler, PraxisStore, PraxisTools
 from praxeon.policy.engine import PolicyEngine
 from praxeon.policy.registry import ToolRegistry
 from praxeon.providers.base import BaseReasoningProvider
@@ -105,6 +106,9 @@ class RuntimeComponents:
     cli_pool: CliSessionPool
     approval_rules: ApprovalRuleStore
     model_catalog: ModelCatalogService
+    praxis_store: PraxisStore
+    praxis_scheduler: PraxisScheduler
+    praxis_tools: PraxisTools
     auth_service: AuthService
     remote_devices: RemoteDeviceService
     remote_security: RemoteSecurityGuard
@@ -174,6 +178,7 @@ def build_components(
     cli_pool: CliSessionPool | None = None,
     approval_rules: ApprovalRuleStore | None = None,
     model_catalog: ModelCatalogService | None = None,
+    praxis_store: PraxisStore | None = None,
 ) -> RuntimeComponents:
     """Construye y conecta los colaboradores del servicio. Lo que se pase ya construido se usa tal cual."""
     cfg = config or default_config
@@ -201,10 +206,14 @@ def build_components(
         # Varias sesiones sobre un mismo workspace no se pisan los archivos sin aviso (FE-009)
         file_coordinator=FileCoordinator(),
     )
-    # Herramientas de servidores MCP y acceso web de solo lectura: en el mismo ToolRegistry/Executor que las nativas
+    # Herramientas de servidores MCP, acceso web de solo lectura y bots programables Praxis
     mcp = McpManager(McpConfigStore(), tools, executor)
     web = WebTools(tools, executor, WebSettingsStore())
     web.register()
+    px_store = praxis_store if praxis_store is not None else PraxisStore(db_path=db("praxis.db"))
+    px_scheduler = PraxisScheduler(store=px_store)
+    px_tools = PraxisTools(store=px_store, scheduler=px_scheduler, registry=tools, executor=executor)
+    px_tools.register()
     risk_engine = RiskEngine(registry=tools)
     classifier = CommandClassifier()
     evidence_engine = EvidenceEngine()
@@ -248,6 +257,9 @@ def build_components(
         cli_pool=cli_pool if cli_pool is not None else CliSessionPool(reaper_interval_seconds=60.0),
         approval_rules=approval_rules if approval_rules is not None else ApprovalRuleStore(db_path=db("approval_rules.db")),
         model_catalog=model_catalog if model_catalog is not None else ModelCatalogService(cache_path=db("model_catalog_cache.json")),
+        praxis_store=px_store,
+        praxis_scheduler=px_scheduler,
+        praxis_tools=px_tools,
         auth_service=AuthService(revocation_db_path=db("auth_revocations.db")),
         remote_devices=RemoteDeviceService(db_path=db("remote_devices.db")),
         remote_security=RemoteSecurityGuard(audit_log_path=db("remote_audit.jsonl")),

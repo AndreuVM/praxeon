@@ -298,6 +298,35 @@ def build_approval_push_payload(event: RuntimeEvent) -> dict[str, Any]:
     }
 
 
+def build_praxis_push_payload(event: RuntimeEvent) -> dict[str, Any]:
+    """Construye una notificación Web Push compacta para el resultado de un bot Praxis."""
+    p = event.payload or {}
+    bot_name = str(p.get("bot_name") or p.get("bot_id") or "Bot Praxis").strip()[:60]
+    bot_id = str(p.get("bot_id") or "").strip()
+    run_id = str(p.get("run_id") or "").strip()
+    session_id = str(p.get("session_id") or event.session_id or "").strip()
+    failed = event.type == EventType.PRAXIS_RUN_FAILED
+    title = f"PRAXEON · Praxis falló: {bot_name}" if failed else f"PRAXEON · Praxis completado: {bot_name}"
+    raw_body = str(p.get("error") or p.get("summary") or ("Revisa el historial del bot." if failed else "Ejecución finalizada.")).strip()
+    if len(raw_body) > MAX_PUSH_BODY_CHARS:
+        raw_body = raw_body[: MAX_PUSH_BODY_CHARS - 3].rstrip() + "..."
+    tag = f"praxeon-praxis-{bot_id or 'bot'}-{run_id or 'run'}"[:128]
+    url = f"/?tab=praxis&session={quote(session_id, safe='')}" if session_id else "/?tab=praxis"
+    return {
+        "title": title[:90],
+        "body": raw_body,
+        "tag": tag,
+        "url": url,
+        "data": {
+            "kind": event.type.value if hasattr(event.type, "value") else str(event.type),
+            "botId": bot_id,
+            "runId": run_id,
+            "sessionId": session_id,
+            "url": url,
+        },
+    }
+
+
 class WebPushSender:
     """Envía notificaciones Web Push cifradas a las suscripciones activas de dispositivos remotos."""
 
@@ -458,8 +487,31 @@ class MobilePushNotifier:
                 self._on_requested(event)
             elif event.type == EventType.APPROVAL_COMPLETED:
                 self._on_completed(event)
+            elif event.type in (EventType.PRAXIS_RUN_COMPLETED, EventType.PRAXIS_RUN_FAILED):
+                self._on_praxis_finished(event)
         except Exception:  # noqa: BLE001 - un fallo de notificación jamás debe afectar al bus del runtime
             logger.warning("Error procesando notificación móvil Web Push", exc_info=True)
+
+    def _on_praxis_finished(self, event: RuntimeEvent) -> None:
+        p = event.payload or {}
+        notify_policy = str(p.get("notify_policy") or "always").strip().lower()
+        if notify_policy == "silent":
+            return
+        if notify_policy == "on_error" and event.type != EventType.PRAXIS_RUN_FAILED:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            ex = self._executor
+        if self._remote_devices.is_paused:
+            return
+        if not self._remote_devices.list_active_push_subscriptions():
+            return
+        payload = build_praxis_push_payload(event)
+        if ex is not None:
+            ex.submit(self._safe_broadcast, payload)
+        else:
+            self._safe_broadcast(payload)
 
     def _on_requested(self, event: RuntimeEvent) -> None:
         key = self._key(event)
@@ -509,6 +561,7 @@ __all__ = [
     "b64url_decode",
     "b64url_encode",
     "build_approval_push_payload",
+    "build_praxis_push_payload",
     "build_vapid_headers",
     "encode_vapid_public_key",
     "encrypt_web_push_payload",

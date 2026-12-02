@@ -73,7 +73,7 @@ class DecisionPipelineMixin(RuntimeHost):
         veto del clasificador (destructivo, privilegios…) se respeta, y lo demás sigue pidiendo confirmación.
         """
         spec = self.registry.get_tool(tool) if tool else None
-        if spec is None or not ((spec.source or "").startswith("mcp:") or spec.source == "web") or assessment.category != CommandCategory.UNKNOWN:
+        if spec is None or not ((spec.source or "").startswith("mcp:") or spec.source in ("web", "praxis")) or assessment.category != CommandCategory.UNKNOWN:
             return assessment
         if not spec.read_only and not spec.requires_confirmation:
             # El operador desactivó expresamente la confirmación de esta herramienta: sigue bajo el supervisor y la

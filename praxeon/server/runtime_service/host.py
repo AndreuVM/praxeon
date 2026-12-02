@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from praxeon.context.manager import ContextManager
     from praxeon.integrations.mcp_client import McpManager
     from praxeon.model_catalog import ModelCatalogService
+    from praxeon.praxis import PraxisScheduler, PraxisStore, PraxisTools
     from praxeon.policy.engine import PolicyEngine
     from praxeon.policy.registry import ToolRegistry
     from praxeon.reasoning.classifier import CommandClassifier
@@ -97,6 +98,9 @@ class RuntimeHost:
     cli_pool: CliSessionPool
     approval_rules: ApprovalRuleStore
     model_catalog: ModelCatalogService
+    praxis_store: PraxisStore
+    praxis_scheduler: PraxisScheduler
+    praxis_tools: PraxisTools
 
     auth_service: AuthService
     session_service: SessionService

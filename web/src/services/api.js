@@ -1286,3 +1286,51 @@ async function webCall(path, options) {
 export const fetchWebSettings = () => webCall('/settings');
 export const saveWebSettings = (patch) => webCall('/settings', { method: 'PUT', body: JSON.stringify(patch) });
 export const testWebSearch = () => webCall('/test', { method: 'POST' });
+
+// ---------------------------------------------------------------- bots programables Praxis (RQ-011)
+async function praxisCall(path, options = {}) {
+  const { includeRemoteOperatorToken = false, remoteOperatorToken = null, ...fetchOpts } = options || {};
+  const res = await authFetch(`${API_BASE}/praxis${path}`, {
+    ...fetchOpts,
+    includeRemoteOperatorToken,
+    remoteOperatorToken,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail || body);
+    } catch { /* cuerpo no JSON */ }
+    throw new Error(detail);
+  }
+  return (await res.json()).data;
+}
+
+export function fetchPraxisBots({ workspace = null, enabled = null } = {}) {
+  const params = new URLSearchParams();
+  if (workspace) params.set('workspace', workspace);
+  if (enabled !== null && enabled !== undefined) params.set('enabled', String(Boolean(enabled)));
+  const qs = params.toString();
+  return praxisCall(qs ? `?${qs}` : '');
+}
+
+export const fetchPraxisBot = (botId, runsLimit = 20) =>
+  praxisCall(`/${encodeURIComponent(botId)}?runs_limit=${runsLimit}`);
+
+export const createPraxisBot = (payload, options = {}) =>
+  praxisCall('', { method: 'POST', body: JSON.stringify(payload), ...options });
+
+export const updatePraxisBot = (botId, payload, options = {}) =>
+  praxisCall(`/${encodeURIComponent(botId)}`, { method: 'PATCH', body: JSON.stringify(payload), ...options });
+
+export const togglePraxisBot = (botId, enabled, options = {}) =>
+  praxisCall(`/${encodeURIComponent(botId)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled: Boolean(enabled) }), ...options });
+
+export const runPraxisBotNow = (botId, options = {}) =>
+  praxisCall(`/${encodeURIComponent(botId)}/run`, { method: 'POST', ...options });
+
+export const deletePraxisBot = (botId, options = {}) =>
+  praxisCall(`/${encodeURIComponent(botId)}`, { method: 'DELETE', ...options });
+
+export const fetchPraxisRuns = (botId, limit = 30) =>
+  praxisCall(`/${encodeURIComponent(botId)}/runs?limit=${limit}`);

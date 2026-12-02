@@ -307,6 +307,9 @@ class MissionRuntimeMixin(RuntimeHost):
             # Tiempo máximo (s) que la misión espera una aprobación humana antes de seguir sin vetar la acción
             "approval_timeout_seconds": (metadata or {}).get("approval_timeout_seconds"),
             "require_step_confirmation": bool((metadata or {}).get("require_step_confirmation", False)),
+            "review_policy": (metadata or {}).get("review_policy"),
+            "origin": (metadata or {}).get("origin"),
+            "praxis_bot_id": (metadata or {}).get("praxis_bot_id"),
         }
 
         with self._lock:

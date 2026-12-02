@@ -34,6 +34,7 @@ import { ensureLiveCatalog } from './utils/modelCatalog';
 const SessionsView = React.lazy(() => import('./components/views/SessionsView'));
 const DecisionsView = React.lazy(() => import('./components/views/DecisionsView'));
 const AgentsView = React.lazy(() => import('./components/views/AgentsView'));
+const PraxisView = React.lazy(() => import('./components/views/PraxisView'));
 const ProvidersView = React.lazy(() => import('./components/views/ProvidersView'));
 const McpView = React.lazy(() => import('./components/views/McpView'));
 const FilesView = React.lazy(() => import('./components/views/FilesView'));
@@ -745,6 +746,16 @@ function DesktopApp() {
                   onSelectSession={handleLoadSession}
                   onLaunchAgentMission={(cfg) => {
                     handleStartMission(cfg);
+                    setActiveNav('live');
+                  }}
+                />
+              )}
+
+              {activeNav === 'praxis' && (
+                <PraxisView
+                  workspace={workspace}
+                  onSelectSession={(sid) => {
+                    handleLoadSession(sid);
                     setActiveNav('live');
                   }}
                 />

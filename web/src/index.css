@@ -564,7 +564,7 @@ button:hover .step-go, button:focus-visible .step-go { opacity: 1 !important; }
 }
 .remote-tabbar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   border-top: 1px solid var(--line);
   background: var(--bg);
   padding: 4px 4px calc(6px + env(safe-area-inset-bottom));
