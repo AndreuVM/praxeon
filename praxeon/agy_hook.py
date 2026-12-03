@@ -242,6 +242,8 @@ def check_workspace_path(raw_path: Any, workspace_root: str | None, *, allow_roo
         return False, 'ruta con variables no permitida'
     if text.startswith(('\\\\', '//')):
         return False, 'ruta UNC o de dispositivo no permitida'
+    if _WINDOWS_DRIVE.match(text) and os.name != 'nt':
+        return False, 'ruta con unidad Windows no permitida en POSIX'
     if len(text) >= 2 and text[1] == ':' and not _WINDOWS_DRIVE.match(text):
         return False, 'ruta relativa a unidad no permitida'
     colon_check = text[2:] if _WINDOWS_DRIVE.match(text) else text

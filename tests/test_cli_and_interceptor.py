@@ -293,7 +293,7 @@ def test_run_visual_live_interactive(monkeypatch):
 def test_model_recovery_menu_options(monkeypatch, tmp_path):
     """Verifica que el menú de recuperación permita seleccionar modelos alternativos o cancelar."""
     import io
-    from praxeon.model_recovery import prompt_model_recovery_menu, _persist_api_key_to_env
+    from praxeon.model_recovery import AVAILABLE_MODELS, prompt_model_recovery_menu, _persist_api_key_to_env
 
     # 1. Opción 1: Groq (con GROQ_API_KEY presente en env)
     monkeypatch.setenv("GROQ_API_KEY", "mock_groq_key")
@@ -308,22 +308,29 @@ def test_model_recovery_menu_options(monkeypatch, tmp_path):
     assert action == "change_model"
     assert payload == "ollama:qwen2.5-coder:7b"
 
-    # 3. Opción 6: gemini-3.6-flash (con GEMINI_API_KEY presente)
+    # 3. Opción 6 y 7: Gemini 3.8 Flash y Gemini 4 Neon (con GEMINI_API_KEY presente)
     monkeypatch.setenv("GEMINI_API_KEY", "mock_gemini_key")
     monkeypatch.setattr("sys.stdin", io.StringIO("6\n"))
     action, payload = prompt_model_recovery_menu("429 Cuota agotada", "ollama:qwen2.5-coder:7b")
     assert action == "change_model"
-    assert payload == "gemini:gemini-3.6-flash"
+    assert payload == "gemini:gemini-3.8-flash"
 
-    # 4. Opción 8: Modelo personalizado
-    monkeypatch.setattr("sys.stdin", io.StringIO("8\ngroq:llama-3.1-8b-instant\n"))
-    action, payload = prompt_model_recovery_menu("Error 404", "gemini-3.6-flash")
+    monkeypatch.setattr("sys.stdin", io.StringIO("7\n"))
+    action, payload = prompt_model_recovery_menu("429 Cuota agotada", "gemini-3.8-flash")
+    assert action == "change_model"
+    assert payload == "gemini:gemini-4-neon"
+
+    # 4. Opción personalizada (len(AVAILABLE_MODELS) + 1)
+    custom_opt = len(AVAILABLE_MODELS) + 1
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{custom_opt}\ngroq:llama-3.1-8b-instant\n"))
+    action, payload = prompt_model_recovery_menu("Error 404", "gemini-3.8-flash")
     assert action == "change_model"
     assert payload == "groq:llama-3.1-8b-instant"
 
-    # 5. Opción 10: Cancelar
-    monkeypatch.setattr("sys.stdin", io.StringIO("10\n"))
-    action, payload = prompt_model_recovery_menu("Error fatal", "gemini-3.6-flash")
+    # 5. Opción cancelar (len(AVAILABLE_MODELS) + 3)
+    abort_opt = len(AVAILABLE_MODELS) + 3
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{abort_opt}\n"))
+    action, payload = prompt_model_recovery_menu("Error fatal", "gemini-3.8-flash")
     assert action == "abort"
     assert payload is None
 

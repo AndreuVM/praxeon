@@ -200,6 +200,17 @@ def test_hook_path_confinement_blocks_outside_dotdot_symlinks_and_protected(ws_e
     assert agy_hook._is_protected_segment('.agents.', PROTECTED_SEGMENT) is True
 
 
+def test_hook_blocks_windows_drive_paths_on_posix(ws_env, monkeypatch):
+    """En POSIX os.path.isabs('Z:/...') es False; una ruta con unidad Windows debe rechazarse explícitamente."""
+    ws = ws_env['ws']
+    pol = agy_tools.build_policy(('file_write',), workspace_root=str(ws))
+    monkeypatch.setattr(agy_hook.os, 'name', 'posix')
+    for drive_path in ('Z:/fuera/escape.txt', 'C:\\Windows\\System32\\cmd.exe'):
+        ok, why = agy_hook.decide(pol, 'write_file', {'Path': drive_path, 'Content': 'x'}, 0)
+        assert ok is False, (drive_path, why)
+        assert 'POSIX' in why or 'unidad' in why
+
+
 # --------------------------------------------------------------------------- 3. Clasificador de comandos y argumentos desconocidos
 def test_hook_command_classifier_allows_safe_and_rejects_high_critical_and_bad_syntax(ws_env):
     ws = ws_env['ws']

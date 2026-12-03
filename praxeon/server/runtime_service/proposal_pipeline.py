@@ -550,7 +550,7 @@ class ResolveStatusStep(Step[ProposalContext]):
 
         ctx.requires_confirmation = decision.requires_confirmation
         tool_call = ctx.built_action().tool_call
-        tool_name = (tool_call.tool_name if tool_call else None) or ""
+        tool_name = str(getattr(tool_call, "tool_name", None) or "") if tool_call else ""
         is_praxis_origin = bool(session_meta.get("origin") == "praxis" or session_meta.get("praxis_bot_id"))
         extra_reasons: list[str] = []
         if is_praxis_origin and tool_name.lower() in ("praxis_create", "praxis_update", "praxis_pause", "praxis_run_now"):
@@ -595,8 +595,9 @@ class ResolveStatusStep(Step[ProposalContext]):
         full_access_authorized = bool(session_meta.get("full_access_authorized_by_operator") or session_meta.get("operator_authorized"))
         step_confirmation = bool(session_meta.get("require_step_confirmation"))
         tool_call = ctx.built_action().tool_call
-        tool = tool_call.tool_name if tool_call else None
-        tool_args = tool_call.arguments if tool_call else {}
+        tool = getattr(tool_call, "tool_name", None) if tool_call else None
+        raw_args = getattr(tool_call, "arguments", None) if tool_call else None
+        tool_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
         registry = getattr(ctx.runtime, "registry", None)
         tool_spec = registry.get_tool(tool) if registry is not None and tool else None
         tool_source = tool_spec.source if tool_spec is not None else None
@@ -620,23 +621,25 @@ class ResolveStatusStep(Step[ProposalContext]):
         # BLOCK, REPLAN y CRITICAL ya se resolvieron antes y nunca llegan aquí; además `approval_rules.match`
         # rechaza rutas sensibles, sintaxis ambigua, sustituciones dinámicas, riesgo superior y modo distinto.
         rules_store = getattr(ctx.runtime, "approval_rules", None)
-        chat_id = session_meta.get("chat_id")
-        ws_root = (
-            session_meta.get("workspace_root")
-            or session_meta.get("working_directory")
-            or (ctx.state.metadata.get("workspace_root") if ctx.state and ctx.state.metadata else None)
-            or (ctx.state.metadata.get("working_directory") if ctx.state and ctx.state.metadata else None)
-        )
-        if not ws_root:
-            from praxeon import workspace_files
-            ws_root = str(workspace_files.workspace_root())
-        if not chat_id:
-            with ctx.runtime._lock:
-                running = ctx.runtime._running_missions.get(ctx.session_id)
-                if isinstance(running, dict):
-                    chat_id = running.get("chat_id")
-
         if rules_store is not None:
+            chat_id = session_meta.get("chat_id")
+            ws_root = (
+                session_meta.get("workspace_root")
+                or session_meta.get("working_directory")
+                or (ctx.state.metadata.get("workspace_root") if ctx.state and ctx.state.metadata else None)
+                or (ctx.state.metadata.get("working_directory") if ctx.state and ctx.state.metadata else None)
+            )
+            if not ws_root:
+                from praxeon import workspace_files
+                ws_root = str(workspace_files.workspace_root())
+            if not chat_id:
+                running_missions = getattr(ctx.runtime, "_running_missions", None)
+                if isinstance(running_missions, dict):
+                    with ctx.runtime._lock:
+                        running = running_missions.get(ctx.session_id)
+                        if isinstance(running, dict):
+                            chat_id = running.get("chat_id")
+
             matched_rule = rules_store.match(
                 tool=tool,
                 arguments=tool_args,
