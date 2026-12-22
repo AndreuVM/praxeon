@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends
 from praxeon.server.auth_deps import require_route_permission
 from praxeon.server.remote_policy import require_local_only
 from praxeon.server.services.auth_service import Permission as P
+from praxeon.server.terminal_guard import require_loopback_origin
 from praxeon.server.routes.agents import router as agents_router
 from praxeon.server.routes.approval_rules import router as approval_rules_router
 from praxeon.server.routes.auth import auth_router
@@ -19,6 +20,7 @@ from praxeon.server.routes.providers import router as providers_router
 from praxeon.server.routes.remote import router as remote_router
 from praxeon.server.routes.sessions import router as sessions_router
 from praxeon.server.routes.skills import router as skills_router
+from praxeon.server.routes.terminal import router as terminal_router
 from praxeon.server.routes.web import router as web_router
 from praxeon.server.routes.workflows import approvals_router as workflow_approvals_router
 from praxeon.server.routes.workflows import router as workflows_router
@@ -43,6 +45,16 @@ api_router.include_router(workflows_router, dependencies=[Depends(require_route_
 api_router.include_router(mcp_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
 api_router.include_router(skills_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
 api_router.include_router(web_router, dependencies=[Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)), Depends(require_local_only)])
+# Terminal integrada (RQ-013): solo el escritorio local, con permiso de administración y un Origin de loopback. El WebSocket
+# (`praxeon.server.terminal_ws`) se registra aparte en `create_app` y aplica las mismas barreras antes de aceptar.
+api_router.include_router(
+    terminal_router,
+    dependencies=[
+        Depends(require_route_permission(P.ADMIN_SETTINGS, P.ADMIN_SETTINGS)),
+        Depends(require_local_only),
+        Depends(require_loopback_origin),
+    ],
+)
 api_router.include_router(workspace_attachments_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.SESSION_EXECUTE))])
 api_router.include_router(workspace_router, dependencies=[Depends(require_route_permission(P.SESSION_READ, P.ADMIN_SETTINGS))])
 

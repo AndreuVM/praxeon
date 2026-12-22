@@ -31,6 +31,7 @@ from praxeon.server.auth_deps import (
 from praxeon.server.dependencies import RuntimeApplicationService, get_runtime_service
 from praxeon.server.services.auth_service import AuthService, Permission, constant_time_equals
 from praxeon.server.services.remote_devices import is_remote_jwt
+from praxeon.server.terminal_guard import RESERVED_TICKET_PREFIX
 
 logger = logging.getLogger("praxeon.server.websocket")
 ws_router = APIRouter()
@@ -257,6 +258,9 @@ async def create_ws_ticket(
     target_session = session_id or (payload.get("session_id") if payload else None)
     if not target_session:
         raise HTTPException(status_code=400, detail="Se requiere 'session_id' para emitir un ticket de streaming.")
+    if str(target_session).startswith(RESERVED_TICKET_PREFIX):
+        # Los tickets de la terminal integrada solo los emite `POST /v1/terminal/{id}/ticket` (solo escritorio local)
+        raise HTTPException(status_code=400, detail="Identificador de sesión reservado.")
     remote_ctx = get_remote_context(request)
     is_remote = remote_ctx is not None or is_remote_client(effective_client_host(request))
     ticket = await issue_ws_ticket(

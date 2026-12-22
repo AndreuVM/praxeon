@@ -20,6 +20,7 @@ from praxeon.runtime.keys import production_keys_problem
 from praxeon.server.host_guard import HostGuardMiddleware, configured_hosts
 from praxeon.server.remote_middleware import RemoteSecurityMiddleware
 from praxeon.server.routes import api_router
+from praxeon.server.terminal_ws import terminal_ws_router
 from praxeon.server.websocket import ws_router
 
 logger = logging.getLogger("praxeon.server.app")
@@ -163,6 +164,7 @@ def create_app(
     # Registrar routers REST y WebSocket
     app.include_router(api_router)
     app.include_router(ws_router)
+    app.include_router(terminal_ws_router)
 
     # Endpoint canónico raíz /metrics compatible con Prometheus y OpenTelemetry Collector
     @app.get("/metrics", response_class=Response, include_in_schema=True)

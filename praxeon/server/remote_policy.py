@@ -3,7 +3,8 @@
 Aplica de forma uniforme las reglas de `docs/seguridad/acceso-remoto.md` (§5.2 y §5.3) tanto para clientes VPN/túnel
 como para dispositivos conectados a través del conector ASGI en proceso (`scope["praxeon.remote"]`):
 - Bloqueo `403` incondicional a rutas reservadas al escritorio local (explorar/sondear disco, mutar workspaces,
-  editor de archivos, borrado de sesiones y administración de MCP/skills/web).
+  editor de archivos, borrado de sesiones, administración de MCP/skills/web y terminal integrada `/v1/terminal*`; el
+  WebSocket de esta última aplica las mismas reglas y se cierra con `1008`).
 - Validación de `workspace` / `workspace_root` explícito contra los workspaces conocidos sin mutar el del escritorio.
 - Controles D10 para Full Access y grupos críticos de `agy_tools`: alcance `total`, doble confirmación, token de
   operador remoto (`X-Remote-Operator-Token`, jamás intercambiable con claves locales) y aviso inmediato del SO en el

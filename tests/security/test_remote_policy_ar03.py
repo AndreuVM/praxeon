@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from praxeon import workspace_store
 from praxeon.desktop.notifications import ApprovalNotifier, RecordingNotifier
@@ -39,6 +40,7 @@ def ar03_env(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAXEON_ALLOW_FULL_ACCESS", "1")
     monkeypatch.delenv("PRAXEON_REMOTE_JWT_SECRET", raising=False)
     monkeypatch.delenv("PRAXEON_REMOTE_OPERATOR_KEY", raising=False)
+    monkeypatch.delenv("PRAXEON_ALLOWED_HOSTS", raising=False)   # un `.env` local con hosts propios no debe invalidar al cliente de pruebas
 
     # Registrar ws_a (activo en el escritorio) y ws_b (favorito conocido); ws_secret queda fuera
     workspace_store.select_workspace(str(ws_a))
@@ -102,6 +104,9 @@ def test_remote_denied_routes_matrix_blocks_all_scopes_and_proxied_clients(ar03_
     assert client.get("/v1/workspace/browse", params={"path": ws_a}, headers=_local_headers()).status_code == 200
     assert client.get("/v1/workspace/validate", params={"path": ws_a}, headers=_local_headers()).status_code == 200
     assert client.get("/v1/workspace/tree", headers=_local_headers()).status_code == 200
+    # ... y consultar la terminal integrada (solo lectura: aquí no se abre ninguna shell real)
+    assert client.get("/v1/terminal/shells", headers=_local_headers()).status_code == 200
+    assert client.get("/v1/terminal", headers=_local_headers()).status_code == 200
 
     dev_ver = _pair(client, scope="ver", name="PhoneVer")
     dev_ctrl = _pair(client, scope="controlar", name="PhoneCtrl")
@@ -147,6 +152,22 @@ def test_remote_denied_routes_matrix_blocks_all_scopes_and_proxied_clients(ar03_
         assert client.get("/v1/skills", headers=hdr).status_code == 403, label
         assert client.post("/v1/skills/open-folder", headers=hdr).status_code == 403, label
         assert client.get("/v1/web/settings", headers=hdr).status_code == 403, label
+
+        # Terminal integrada (RQ-013): una shell remota sería Full Access sin supervisión -> 403 en REST y cierre 1008 en el WS
+        for method, path in (
+            ("GET", "/v1/terminal/shells"),
+            ("GET", "/v1/terminal"),
+            ("POST", "/v1/terminal"),
+            ("DELETE", "/v1/terminal/term_x"),
+            ("POST", "/v1/terminal/term_x/ticket"),
+        ):
+            response = client.request(method, path, json={} if method == "POST" else None, headers=hdr)
+            assert response.status_code == 403, (label, method, path)
+        with pytest.raises(WebSocketDisconnect) as closed, client.websocket_connect(
+            "/v1/terminal/term_x/stream?ticket=wst_x", headers=hdr
+        ):
+            pass
+        assert closed.value.code == 1008, label
 
 
 def test_explicit_known_workspace_never_mutates_desktop_active_workspace(ar03_env):
