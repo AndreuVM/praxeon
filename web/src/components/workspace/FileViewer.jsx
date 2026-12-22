@@ -1,9 +1,12 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { X, Save, Eye, Code2, Download } from 'lucide-react';
+import { X, Save, Eye, Code2, Download, PanelRight, PanelRightOpen, PanelRightClose, Terminal } from 'lucide-react';
 import Markdown from '../Markdown';
 import { fetchWorkspaceBlob } from '../../services/workspaceFiles';
 import { baseName, isDirty, isSvg } from '../../utils/viewerState';
+import { resolveEffectiveViewerFocus } from '../../utils/terminalWorkbench';
 import { viewerStore } from './viewerInstance';
+import NewTerminalButton from './NewTerminalButton';
+import TerminalView from './TerminalView';
 
 // Monaco va en su propio chunk (code splitting, AUDIT-P2): solo se descarga al abrir un archivo.
 const MonacoEditor = React.lazy(() => import('./MonacoEditor'));
@@ -107,15 +110,46 @@ function BinaryView({ tab }) {
   );
 }
 
+function terminalDotClass(term) {
+  if (term.status === 'exited') return term.exitCode === 0 ? 'dot idle' : 'dot bad';
+  if (term.status === 'error') return 'dot bad';
+  if (term.status === 'reconnecting' || term.status === 'connecting') return 'dot run';
+  return 'dot';
+}
+
 /**
  * Visor/editor de archivos del workspace (FE-003). Editor tipo VS Code (Monaco) con pestañas; muestra imágenes, SVG, PDF,
  * Markdown y HTML. Las pestañas y el texto sin guardar viven en `viewerStore` (por workspace), no en este componente: al cambiar
  * de vista o de workspace siguen ahí (FE-010). Abrir un archivo desde el árbol es `viewerStore.open(workspacePath, ruta)`.
+ *
+ * En RQ-013 (Fase 4), cuando `terminalPlacement === 'tab'`, las terminales del workspace aparecen como pestañas más junto a los
+ * archivos, pero viven exclusivamente en `terminalStore` y jamás se mezclan con el estado de guardado ni `beforeunload` del visor.
  */
-export default function FileViewer({ workspacePath = '' }) {
+export default function FileViewer({
+  workspacePath = '',
+  terminalPlacement = 'panel',
+  terminalPanelOpen = false,
+  terminals = [],
+  activeTerminalId = null,
+  viewerFocus = 'file',
+  capabilities = null,
+  capabilitiesError = null,
+  defaultShellId = null,
+  openingTerminal = false,
+  onNewTerminal = null,
+  onRefreshCapabilities = null,
+  onSelectFile = null,
+  onSelectTerminal = null,
+  onCloseTerminal = null,
+  onTogglePlacement = null,
+  onTogglePanel = null,
+  onTerminalFocus = null,
+  onTerminalBlur = null,
+}) {
   const ws = workspacePath;
   useState(() => viewerStore.ensure(ws));            // estado inicial (rutas recordadas) ya en el primer pintado
-  const { tabs, active: activePath } = useSyncExternalStore(viewerStore.subscribe, () => viewerStore.snapshot(ws));
+  const getViewerSnapshot = () => viewerStore.snapshot(ws);
+  const { tabs, active: activePath } = useSyncExternalStore(viewerStore.subscribe, getViewerSnapshot, getViewerSnapshot);
 
   // Al mostrar el visor: reabrir lo que falte y refrescar lo que no esté modificado.
   useEffect(() => { viewerStore.activate(ws); }, [ws]);
@@ -129,7 +163,10 @@ export default function FileViewer({ workspacePath = '' }) {
 
   const patch = useCallback((path, changes) => viewerStore.patch(ws, path, changes), [ws]);
   const stableSave = useCallback(() => viewerStore.save(ws), [ws]);
-  const setActivePath = useCallback((path) => viewerStore.select(ws, path), [ws]);
+  const selectFileTab = useCallback((path) => {
+    viewerStore.select(ws, path);
+    onSelectFile?.();
+  }, [ws, onSelectFile]);
 
   const close = (path) => {
     const t = tabs.find((x) => x.path === path);
@@ -138,6 +175,15 @@ export default function FileViewer({ workspacePath = '' }) {
   };
 
   const dirty = isDirty;
+  const showTerminalTabs = terminalPlacement === 'tab';
+  const activeTerminal = terminals.find((t) => t.id === activeTerminalId) || terminals[0] || null;
+  const effectiveFocus = resolveEffectiveViewerFocus({
+    placement: terminalPlacement,
+    viewerFocus,
+    fileTabCount: tabs.length,
+    terminalCount: terminals.length,
+  });
+
   const tab = tabs.find((t) => t.path === activePath) || null;
   const lang = tab ? langOf(tab.path) : 'plaintext';
   const svg = tab ? isSvg(tab.path) : false;
@@ -145,21 +191,185 @@ export default function FileViewer({ workspacePath = '' }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0 }}>
-      <div role="tablist" style={{ display: 'flex', overflowX: 'auto', borderBottom: '1px solid var(--line)' }}>
-        {tabs.map((t) => (
-          <div key={t.path} role="tab" aria-selected={t.path === activePath} onClick={() => setActivePath(t.path)}
-            style={{ ...bar, borderBottom: 0, cursor: 'pointer', background: t.path === activePath ? 'var(--surface)' : 'transparent', whiteSpace: 'nowrap' }} title={t.path}>
-            <span>{baseName(t.path)}{dirty(t) ? ' ●' : ''}</span>
-            <button type="button" aria-label={`Cerrar ${baseName(t.path)}`} onClick={(e) => { e.stopPropagation(); close(t.path); }} style={{ background: 'none', border: 0, color: 'inherit', cursor: 'pointer' }}>
-              <X size={12} />
-            </button>
+      <div style={{ display: 'flex', alignItems: 'stretch', borderBottom: '1px solid var(--line)', minHeight: 33 }}>
+        <div role="tablist" aria-label="Pestañas del visor" style={{ display: 'flex', flex: 1, minWidth: 0, overflowX: 'auto' }}>
+          {tabs.map((t) => {
+            const isSelected = effectiveFocus === 'file' && t.path === activePath;
+            return (
+              <div
+                key={`file:${t.path}`}
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => selectFileTab(t.path)}
+                style={{
+                  ...bar,
+                  borderBottom: 0,
+                  borderRight: '1px solid var(--line)',
+                  cursor: 'pointer',
+                  background: isSelected ? 'var(--surface)' : 'transparent',
+                  color: isSelected ? 'var(--text)' : 'var(--muted)',
+                  whiteSpace: 'nowrap',
+                }}
+                title={t.path}
+              >
+                <span>{baseName(t.path)}{dirty(t) ? ' ●' : ''}</span>
+                <button
+                  type="button"
+                  aria-label={`Cerrar ${baseName(t.path)}`}
+                  onClick={(e) => { e.stopPropagation(); close(t.path); }}
+                  style={{ background: 'none', border: 0, color: 'inherit', cursor: 'pointer', display: 'inline-flex', padding: 1 }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+
+          {showTerminalTabs && terminals.map((term) => {
+            const isSelected = effectiveFocus === 'terminal' && activeTerminal?.id === term.id;
+            const tooltip = `${term.shellLabel || term.shellId}${term.cwd ? ` · ${term.cwd}` : ''}`;
+            return (
+              <div
+                key={`term:${term.id}`}
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => onSelectTerminal?.(term.id)}
+                style={{
+                  ...bar,
+                  borderBottom: 0,
+                  borderRight: '1px solid var(--line)',
+                  cursor: 'pointer',
+                  background: isSelected ? 'var(--surface)' : 'transparent',
+                  color: isSelected ? 'var(--text)' : 'var(--muted)',
+                  whiteSpace: 'nowrap',
+                }}
+                title={tooltip}
+              >
+                <span className={terminalDotClass(term)} />
+                <Terminal size={12} style={{ flexShrink: 0 }} />
+                <span>{term.title}</span>
+                <button
+                  type="button"
+                  aria-label={`Cerrar terminal ${term.title}`}
+                  onClick={(e) => { e.stopPropagation(); onCloseTerminal?.(term.id); }}
+                  style={{ background: 'none', border: 0, color: 'inherit', cursor: 'pointer', display: 'inline-flex', padding: 1 }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {onNewTerminal && (
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '3px 8px', flexShrink: 0, borderLeft: '1px solid var(--line)' }}>
+            <NewTerminalButton
+              capabilities={capabilities}
+              capabilitiesError={capabilitiesError}
+              defaultShellId={defaultShellId}
+              terminalCount={terminals.length}
+              opening={openingTerminal}
+              onOpenTerminal={onNewTerminal}
+              onRefreshCapabilities={onRefreshCapabilities}
+            />
+
+            {showTerminalTabs && terminals.length > 0 && onTogglePlacement && (
+              <button
+                type="button"
+                onClick={onTogglePlacement}
+                aria-label="Mover terminal al panel lateral derecho"
+                title="Mover al panel lateral derecho"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '3px 7px',
+                  borderRadius: 6,
+                  border: '1px solid var(--line)',
+                  background: 'transparent',
+                  color: 'var(--muted)',
+                  fontSize: 12,
+                }}
+              >
+                <PanelRight size={13} />
+              </button>
+            )}
+
+            {!showTerminalTabs && onTogglePanel && (
+              <button
+                type="button"
+                onClick={onTogglePanel}
+                aria-pressed={terminalPanelOpen}
+                aria-label={terminalPanelOpen ? 'Ocultar panel de terminal' : 'Mostrar panel de terminal'}
+                title={terminalPanelOpen ? 'Ocultar panel de terminal (Ctrl+`)' : 'Mostrar panel de terminal (Ctrl+`)'}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '3px 7px',
+                  borderRadius: 6,
+                  border: `1px solid ${terminalPanelOpen ? 'var(--accent)' : 'var(--line)'}`,
+                  background: terminalPanelOpen ? 'var(--surface)' : 'transparent',
+                  color: terminalPanelOpen ? 'var(--accent)' : 'var(--muted)',
+                  fontSize: 12,
+                }}
+              >
+                {terminalPanelOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+                {terminals.length > 0 && <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{terminals.length}</span>}
+              </button>
+            )}
           </div>
-        ))}
+        )}
       </div>
 
-      {!tab && <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: 'var(--muted)' }}>Elige un archivo del explorador</div>}
+      {showTerminalTabs && activeTerminal && (
+        <div
+          style={{
+            display: effectiveFocus === 'terminal' ? 'flex' : 'none',
+            flexDirection: 'column',
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+          }}
+        >
+          <div style={bar}>
+            <Terminal size={13} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+            <span style={{ color: 'var(--text)', fontWeight: 500 }}>{activeTerminal.title}</span>
+            <span style={{ color: 'var(--muted)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {activeTerminal.cwd ? activeTerminal.cwd : 'Raíz del workspace'}
+              {activeTerminal.pid ? ` · PID ${activeTerminal.pid}` : ''}
+            </span>
+            {onTogglePlacement && (
+              <button
+                type="button"
+                onClick={onTogglePlacement}
+                style={{ ...toolBtn, padding: '2px 8px', borderRadius: 6, border: '1px solid var(--line)', background: 'transparent', color: 'var(--muted)' }}
+                title="Mover terminales al panel lateral derecho"
+              >
+                <PanelRight size={13} /> Panel lateral
+              </button>
+            )}
+          </div>
+          <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex' }} onPointerDownCapture={onTerminalFocus}>
+            <TerminalView
+              workspacePath={ws}
+              terminal={activeTerminal}
+              visible={effectiveFocus === 'terminal'}
+              onClose={onCloseTerminal}
+              onFocus={onTerminalFocus}
+              onBlur={onTerminalBlur}
+            />
+          </div>
+        </div>
+      )}
 
-      {tab && (
+      {effectiveFocus === 'file' && !tab && (
+        <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: 'var(--muted)' }}>
+          {onNewTerminal ? 'Elige un archivo del explorador o abre una terminal' : 'Elige un archivo del explorador'}
+        </div>
+      )}
+
+      {effectiveFocus === 'file' && tab && (
         <>
           <div style={bar}>
             <span style={{ color: 'var(--muted)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{tab.path}</span>

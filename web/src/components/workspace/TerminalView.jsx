@@ -56,7 +56,8 @@ export default function TerminalView({
   onFocus,
   onBlur,
 }) {
-  const snapshot = useSyncExternalStore(store.subscribe, () => store.snapshot(workspacePath));
+  const getStoreSnapshot = () => store.snapshot(workspacePath);
+  const snapshot = useSyncExternalStore(store.subscribe, getStoreSnapshot, getStoreSnapshot);
   const resolvedId = terminalProp?.id || terminalIdProp || snapshot.active;
   const storeEntry = snapshot.terminals.find((t) => t.id === resolvedId) || null;
   const terminal = terminalProp || storeEntry;

@@ -3,19 +3,36 @@
 // Guarda solo rutas relativas y números, NUNCA contenido de archivos. Vive en `sessionStorage`: sobrevive a recargas y es propio de
 // cada ventana del navegador. El explorador es del workspace, no del panel: no depende de qué panel tiene el foco.
 //
-// Todo lo que decide algo son funciones puras sobre un estado `{ open, currentDir, selected, scroll, viewer }`; el almacén solo lee
+// Todo lo que decide algo son funciones puras sobre un estado `{ open, currentDir, selected, scroll, viewer, terminal }`; el almacén solo lee
 // y escribe. Así se prueban sin navegador. `viewer` (FE-010) son las pestañas del visor: solo sus rutas y cuál está activa. El
-// texto de los archivos, editado o no, NUNCA llega aquí: vive en memoria (`viewerStore.js`).
+// texto de los archivos, editado o no, NUNCA llega aquí: vive en memoria (`viewerStore.js`). `terminal` (RQ-013) recuerda solo
+// dónde vive la terminal (panel lateral derecho o pestaña del visor), si el panel está visible y su ancho — jamás salida ni comandos.
 
 export const STORAGE_KEY = 'praxeon:explorer:v1';
 export const MAX_OPEN = 200;          // carpetas abiertas que se recuerdan por workspace (las más recientes)
 export const MAX_WORKSPACES = 20;     // workspaces recordados (los más recientes)
 export const MAX_VIEWER_TABS = 30;    // pestañas del visor que se recuerdan por workspace (las más recientes)
+export const DEFAULT_TERMINAL_PANEL_WIDTH = 460;
+export const MIN_TERMINAL_PANEL_WIDTH = 260;
+export const MAX_TERMINAL_PANEL_WIDTH = 1200;
 const MAX_PATH = 1024;
 const MAX_SCROLL = 10_000_000;
 
 export const emptyViewer = () => ({ tabs: [], active: null });
-export const emptyState = () => ({ open: [], currentDir: '', selected: null, scroll: 0, viewer: emptyViewer() });
+export const emptyTerminalLayout = () => ({
+  placement: 'panel',
+  panelOpen: false,
+  panelWidth: DEFAULT_TERMINAL_PANEL_WIDTH,
+  viewerFocus: 'file',
+});
+export const emptyState = () => ({
+  open: [],
+  currentDir: '',
+  selected: null,
+  scroll: 0,
+  viewer: emptyViewer(),
+  terminal: emptyTerminalLayout(),
+});
 
 /** Ruta relativa válida de un workspace, con «/» como separador: sin «..», sin segmentos vacíos, sin raíz ni unidad de disco. */
 export function isRelPath(p) {
@@ -42,6 +59,20 @@ export function sanitize(raw) {
   if (isRelPath(raw.selected)) out.selected = raw.selected;
   if (typeof raw.scroll === 'number' && Number.isFinite(raw.scroll) && raw.scroll > 0) out.scroll = Math.min(Math.round(raw.scroll), MAX_SCROLL);
   out.viewer = sanitizeViewer(raw.viewer);
+  out.terminal = sanitizeTerminalLayout(raw.terminal);
+  return out;
+}
+
+/** Disposición de la terminal por workspace: sitio ('panel' | 'tab'), visibilidad del panel, ancho acotado y foco del visor. */
+export function sanitizeTerminalLayout(raw) {
+  const out = emptyTerminalLayout();
+  if (!raw || typeof raw !== 'object') return out;
+  if (raw.placement === 'tab' || raw.placement === 'panel') out.placement = raw.placement;
+  if (typeof raw.panelOpen === 'boolean') out.panelOpen = raw.panelOpen;
+  if (typeof raw.panelWidth === 'number' && Number.isFinite(raw.panelWidth)) {
+    out.panelWidth = Math.max(MIN_TERMINAL_PANEL_WIDTH, Math.min(MAX_TERMINAL_PANEL_WIDTH, Math.round(raw.panelWidth)));
+  }
+  if (raw.viewerFocus === 'terminal' || raw.viewerFocus === 'file') out.viewerFocus = raw.viewerFocus;
   return out;
 }
 

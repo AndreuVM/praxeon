@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense, useSyncExternalStore } from 'react';
 import ErrorBoundary from './components/ErrorBoundary';
 import {
-  Activity, FolderOpen,
+  Activity, FolderOpen, Terminal, PanelRight,
   Plus, Map as MapIcon, ScrollText, History, FlaskConical, SquarePen, KeyRound, Pause, Play, Square, Columns2, X, Maximize2, Minimize2,
 } from 'lucide-react';
 import Header from './components/Header';
@@ -30,6 +30,8 @@ import { buildCascadeDecisionModel } from './utils/cascadeConfig';
 import { rebuildChatFromSession } from './utils/chatFromEvents';
 import { downloadJsonFile } from './utils/reasoningTelemetry';
 import { ensureLiveCatalog } from './utils/modelCatalog';
+import { isTerminalToggleShortcut } from './utils/terminalKeys';
+import { terminalStore } from './components/workspace/terminalInstance';
 
 const SessionsView = React.lazy(() => import('./components/views/SessionsView'));
 const DecisionsView = React.lazy(() => import('./components/views/DecisionsView'));
@@ -169,9 +171,32 @@ function DesktopApp() {
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [isWsFlyoutOpen, setIsWsFlyoutOpen] = useState(false);
+  const [terminalCommand, setTerminalCommand] = useState(null);
+  const terminalCommandSeqRef = useRef(0);
   const { workspace, choose: chooseWorkspace, forget: forgetWorkspace, pin: pinWorkspace, alias: aliasWorkspace } = useWorkspace();
   const workspaceRef = useRef(null);
   workspaceRef.current = workspace;
+  const activeNavForShortcutRef = useRef(activeNav);
+  useEffect(() => {
+    activeNavForShortcutRef.current = activeNav;
+  }, [activeNav]);
+
+  const dispatchTerminalCommand = useCallback((type) => {
+    const seq = ++terminalCommandSeqRef.current;
+    setActiveNav('files');
+    setTerminalCommand({ seq, type });
+  }, []);
+
+  const handleTerminalCommandHandled = useCallback((seq) => {
+    setTerminalCommand((cur) => (cur && cur.seq === seq ? null : cur));
+  }, []);
+
+  const getAppTerminalSnapshot = () => terminalStore.snapshot(workspace?.path || '');
+  const terminalSnapshot = useSyncExternalStore(
+    terminalStore.subscribe,
+    getAppTerminalSnapshot,
+    getAppTerminalSnapshot,
+  );
 
   // Cambio rápido de workspace (atajos, riel y paleta): avisa del destino y de cualquier fallo
   const switchWorkspace = useCallback(async (path) => {
@@ -212,17 +237,24 @@ function DesktopApp() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Ctrl K / ⌘ K abre la paleta de comandos
+  // Ctrl K / ⌘ K abre la paleta de comandos; Ctrl ` muestra u oculta el panel de terminal en Archivos (RQ-013)
   useEffect(() => {
     const onKey = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsPaletteOpen((v) => !v);
+        return;
+      }
+      if (isTerminalToggleShortcut(e)) {
+        e.preventDefault();
+        setIsPaletteOpen(false);
+        const type = activeNavForShortcutRef.current === 'files' ? 'toggle-panel' : 'show-panel';
+        dispatchTerminalCommand(type);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [dispatchTerminalCommand]);
 
   // Escuchar eventos globales de 401/403 para abrir modal de autenticación reactivo
   useEffect(() => {
@@ -622,6 +654,35 @@ function DesktopApp() {
       .map((w) => ({ id: `workspace-${w.path}`, group: 'Workspaces', label: `Ir a ${w.name}${w.slot ? ` (Alt+${w.slot})` : ''}`, icon: FolderOpen, run: () => switchWorkspace(w.path) })),
     { id: 'api-key', group: 'Proyecto y cuenta', label: 'Configurar la clave de API', icon: KeyRound, run: () => setIsAuthModalOpen(true) },
     { id: 'remote-access', group: 'Proyecto y cuenta', label: 'Acceso remoto (móvil y QR)', icon: KeyRound, run: () => { setSettingsTab('remote'); setActiveNav('settings'); } },
+    { id: 'terminal-new', group: 'Terminal', label: 'Nueva terminal', icon: Terminal, run: () => dispatchTerminalCommand('new-terminal') },
+    {
+      id: 'terminal-toggle-panel',
+      group: 'Terminal',
+      label: 'Mostrar u ocultar panel de terminal',
+      hint: 'Ctrl+`',
+      icon: PanelRight,
+      run: () => dispatchTerminalCommand(activeNav === 'files' ? 'toggle-panel' : 'show-panel'),
+    },
+    {
+      id: 'terminal-toggle-placement',
+      group: 'Terminal',
+      label: 'Cambiar terminal entre pestaña y panel lateral',
+      icon: Columns2,
+      run: () => dispatchTerminalCommand('toggle-placement'),
+    },
+    ...(workspace?.path && terminalSnapshot.active
+      ? [{
+          id: 'terminal-close-active',
+          group: 'Terminal',
+          label: 'Cerrar terminal activa',
+          icon: X,
+          run: () => {
+            terminalStore.close(workspace.path, terminalSnapshot.active).catch((err) => {
+              notify(err?.message || 'No se pudo cerrar la terminal.');
+            });
+          },
+        }]
+      : []),
     ...NAV_ITEMS.filter((i) => i.id !== 'live').map((i) => ({ id: `view-${i.id}`, group: 'Vistas', label: i.label, icon: i.icon, run: () => setActiveNav(i.id) })),
   ];
 
@@ -767,7 +828,13 @@ function DesktopApp() {
 
               {activeNav === 'mcp' && <McpView />}
 
-              {activeNav === 'files' && <FilesView workspace={workspace} />}
+              {activeNav === 'files' && (
+                <FilesView
+                  workspace={workspace}
+                  terminalCommand={terminalCommand}
+                  onTerminalCommandHandled={handleTerminalCommandHandled}
+                />
+              )}
 
               {activeNav === 'skills' && <SkillsView />}
 

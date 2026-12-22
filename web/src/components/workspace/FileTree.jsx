@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronRight, ChevronDown, Folder, FolderOpen, File, RefreshCw, FilePlus, FolderPlus, Pencil, Trash2 } from 'lucide-react';
+import { ChevronRight, ChevronDown, Folder, FolderOpen, File, RefreshCw, FilePlus, FolderPlus, Pencil, Trash2, Terminal } from 'lucide-react';
 import {
   fetchWorkspaceTree,
   createWorkspaceEntry,
@@ -12,6 +12,59 @@ import { explorerStore, isInside, moveRel, removed, renamed, reveal, setOpen as 
 
 const ROW = { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 8px', cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap', userSelect: 'none' };
 const iconBtn = { background: 'none', border: 0, color: 'inherit', cursor: 'pointer', padding: 2, display: 'inline-flex', opacity: 0.75 };
+const CTX_MENU = {
+  position: 'fixed',
+  zIndex: 120,
+  minWidth: 205,
+  padding: 4,
+  borderRadius: 'var(--r-ui)',
+  border: '1px solid var(--line)',
+  background: 'var(--surface)',
+  color: 'var(--text)',
+  boxShadow: 'var(--shadow-overlay)',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 2,
+  fontSize: 'var(--fs-secondary)',
+};
+const CTX_ITEM = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: 12,
+  width: '100%',
+  padding: '6px 10px',
+  border: 0,
+  borderRadius: 6,
+  background: 'transparent',
+  color: 'inherit',
+  textAlign: 'left',
+  cursor: 'pointer',
+};
+
+function ContextMenuItem({ icon: Icon, label, shortcut, danger = false, onClick }) {
+  const [hover, setHover] = useState(false);
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      style={{
+        ...CTX_ITEM,
+        background: hover ? 'var(--hover)' : 'transparent',
+        color: danger ? 'var(--bad)' : 'inherit',
+      }}
+    >
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        {Icon && <Icon size={13} strokeWidth={1.7} />}
+        <span>{label}</span>
+      </span>
+      {shortcut && <span style={{ color: 'var(--muted)', fontSize: 'var(--fs-label)', fontFamily: 'var(--font-mono)' }}>{shortcut}</span>}
+    </button>
+  );
+}
 
 const parentOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 const joinPath = (dir, name) => (dir ? `${dir}/${name}` : name);
@@ -105,23 +158,23 @@ function NameInput({ initial = '', depth, icon: Icon, onSubmit, onCancel }) {
   );
 }
 
-function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
+function Node({ entry, depth, selectedPath, onOpenFile, reloadState, ctx }) {
   const [open, setOpen] = useState(() => entry.type === 'dir' && ctx.isOpen(entry.rel_path));   // restaurado al volver al explorador
   const [hover, setHover] = useState(false);
   const [state, setState] = useState({ loading: false, error: null, entries: null, truncated: false });
   const isDir = entry.type === 'dir';
-  const { creating, renaming, startCreate, startRename, commitCreate, commitRename, cancel, remove, focusDir, dragDir, setDragDir, drop } = ctx;
+  const { creating, renaming, startCreate, startRename, commitCreate, commitRename, cancel, remove, focusDir, dragDir, setDragDir, drop, openTerminalHere, openContextMenu } = ctx;
   const dropDir = isDir ? entry.rel_path : parentOf(entry.rel_path);
 
   const { loadStart, loadEnd, gone, forgetMissing } = ctx;
-  const load = useCallback(async () => {
-    setState((s) => ({ ...s, loading: true, error: null }));
+  const load = useCallback(async (silent = false) => {
+    setState((s) => ({ ...s, loading: silent ? s.loading : true, error: null }));
     loadStart();
     try {
       const data = await fetchWorkspaceTree(entry.rel_path);
       setState({ loading: false, error: null, entries: data.entries, truncated: data.truncated });
     } catch (err) {
-      setState({ loading: false, error: err.message, entries: null, truncated: false });
+      setState((s) => ({ loading: false, error: err.message, entries: silent ? s.entries : null, truncated: silent ? s.truncated : false }));
       if (err.status === 404) gone(entry.rel_path);    // la carpeta ya no existe: se olvida (no se reabrirá si se recrea)
     } finally {
       loadEnd();
@@ -129,8 +182,8 @@ function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
   }, [entry.rel_path, loadStart, loadEnd, gone]);
 
   useEffect(() => {
-    if (open) load();
-  }, [reloadKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (open) load(Boolean(reloadState?.silent));
+  }, [reloadState?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Una ruta recordada (carpeta abierta, selección o carpeta actual) que ya no aparece en el listado de su carpeta se olvida sin error.
   // Solo al cambiar el listado: un archivo recién creado se selecciona antes de que el listado se recargue.
@@ -182,6 +235,11 @@ function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
           tabIndex={0}
           style={{ ...ROW, paddingLeft: 8 + depth * 14, background: dragDir === dropDir && isDir ? 'rgba(110,160,255,.22)' : selected ? 'var(--hover, rgba(127,127,127,.18))' : 'transparent' }}
           onClick={toggle}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openContextMenu(e, entry);
+          }}
           draggable
           onDragStart={(e) => {
             e.dataTransfer.setData(ENTRY_MIME, entry.rel_path);
@@ -215,6 +273,9 @@ function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
             <span style={{ display: 'inline-flex', gap: 2, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
               {isDir && (
                 <>
+                  {openTerminalHere && (
+                    <button type="button" style={iconBtn} aria-label={`Abrir terminal en ${entry.name}`} title="Abrir terminal aquí" onClick={() => openTerminalHere(entry.rel_path)}><Terminal size={13} /></button>
+                  )}
                   <button type="button" style={iconBtn} aria-label={`Nuevo archivo en ${entry.name}`} title="Nuevo archivo" onClick={() => startCreate(entry.rel_path, 'file')}><FilePlus size={13} /></button>
                   <button type="button" style={iconBtn} aria-label={`Nueva carpeta en ${entry.name}`} title="Nueva carpeta" onClick={() => startCreate(entry.rel_path, 'dir')}><FolderPlus size={13} /></button>
                 </>
@@ -241,7 +302,7 @@ function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
             <div style={{ ...ROW, paddingLeft: 22 + depth * 14, color: 'var(--muted)' }}>Carpeta vacía</div>
           )}
           {state.entries?.map((child) => (
-            <Node key={child.rel_path} entry={child} depth={depth + 1} selectedPath={selectedPath} onOpenFile={onOpenFile} reloadKey={reloadKey} ctx={ctx} />
+            <Node key={child.rel_path} entry={child} depth={depth + 1} selectedPath={selectedPath} onOpenFile={onOpenFile} reloadState={reloadState} ctx={ctx} />
           ))}
           {state.truncated && <div style={{ ...ROW, paddingLeft: 22 + depth * 14, color: 'var(--muted)' }}>… hay más entradas (lista truncada)</div>}
         </div>
@@ -250,12 +311,13 @@ function Node({ entry, depth, selectedPath, onOpenFile, reloadKey, ctx }) {
   );
 }
 
-/** Árbol del workspace activo con gestión de archivos (FE-001 + crear, renombrar y eliminar). Se recarga al cambiar de workspace. */
-export default function FileTree({ selectedPath = null, onOpenFile, workspaceName = '', workspacePath = '', onSelectedMissing }) {
+/** Árbol del workspace activo con gestión de archivos (FE-001 + crear, renombrar, eliminar y menú contextual). Se recarga al cambiar de workspace. */
+export default function FileTree({ selectedPath = null, onOpenFile, workspaceName = '', workspacePath = '', onSelectedMissing, onOpenTerminalHere = null, refreshSignal = 0 }) {
   const [root, setRoot] = useState({ loading: true, error: null, entries: [], truncated: false });
-  const [reloadKey, setReloadKey] = useState(0);
+  const [reloadState, setReloadState] = useState({ key: 0, silent: false });
   const [creating, setCreating] = useState(null);   // { dir, kind }
   const [renaming, setRenaming] = useState(null);   // rel_path
+  const [contextMenu, setContextMenu] = useState(null); // { x, y, entry }
   // Estado recordado de este workspace (carpetas abiertas, carpeta actual, desplazamiento). El árbol se monta con la clave del
   // workspace, así que este estado inicial es siempre el del workspace que se muestra. Sin ruta no se guarda nada.
   const [initial] = useState(() => explorerStore.save(workspacePath, (s) => reveal(s, selectedPath)));
@@ -303,24 +365,64 @@ export default function FileTree({ selectedPath = null, onOpenFile, workspaceNam
     for (const p of [...openSet.current, sel, cur]) if (p && parentOf(p) === parent && !names.has(p)) gone(p);
   }, [gone]);
 
-  const loadRoot = useCallback(async () => {
-    setRoot((r) => ({ ...r, loading: true, error: null }));
+  const loadRoot = useCallback(async (silent = false) => {
+    setRoot((r) => ({ ...r, loading: silent ? r.loading : true, error: null }));
     loadStart();
     try {
       const data = await fetchWorkspaceTree('');
       setRoot({ loading: false, error: null, entries: data.entries, truncated: data.truncated });
       if (!data.truncated) forgetMissing('', data.entries);
     } catch (err) {
-      setRoot({ loading: false, error: err.message, entries: [], truncated: false });
+      setRoot((r) => ({ loading: false, error: err.message, entries: silent ? r.entries : [], truncated: silent ? r.truncated : false }));
     } finally {
       loadEnd();
     }
   }, [loadStart, loadEnd, forgetMissing]);
 
-  const refresh = useCallback(() => {
-    setReloadKey((k) => k + 1);
-    loadRoot();
+  const refresh = useCallback((silent = false) => {
+    setReloadState((prev) => ({ key: prev.key + 1, silent }));
+    loadRoot(silent);
   }, [loadRoot]);
+
+  // Refresco silencioso cuando vuelve el foco desde la terminal (RQ-013): sin parpadeo ni pérdida de carpetas abiertas
+  const prevRefreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal > 0 && refreshSignal !== prevRefreshSignalRef.current) {
+      prevRefreshSignalRef.current = refreshSignal;
+      refresh(true);
+    }
+  }, [refreshSignal, refresh]);
+
+  // Cerrar menú contextual al hacer clic fuera, pulsar Escape o perder foco
+  useEffect(() => {
+    if (!contextMenu) return undefined;
+    const closeMenu = () => setContextMenu(null);
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+      }
+    };
+    window.addEventListener('pointerdown', closeMenu);
+    window.addEventListener('blur', closeMenu);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', closeMenu);
+      window.removeEventListener('blur', closeMenu);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [contextMenu]);
+
+  const openContextMenu = useCallback((e, entry) => {
+    const maxX = typeof window !== 'undefined' ? Math.max(8, window.innerWidth - 220) : e.clientX;
+    const maxY = typeof window !== 'undefined' ? Math.max(8, window.innerHeight - 210) : e.clientY;
+    setContextMenu({
+      x: Math.min(e.clientX, maxX),
+      y: Math.min(e.clientY, maxY),
+      entry,
+    });
+  }, []);
 
   useEffect(() => {
     loadRoot();
@@ -475,6 +577,8 @@ export default function FileTree({ selectedPath = null, onOpenFile, workspaceNam
   const ctx = {
     dragDir,
     setDragDir,
+    openTerminalHere: onOpenTerminalHere,
+    openContextMenu,
     drop: (e, dir) => {
       if (isInternal(e)) {
         const source = e.dataTransfer.getData(ENTRY_MIME);
@@ -559,7 +663,7 @@ export default function FileTree({ selectedPath = null, onOpenFile, workspaceNam
         <span style={{ display: 'inline-flex', gap: 4 }}>
           <button type="button" aria-label="Nuevo archivo" title="Nuevo archivo" onClick={() => ctx.startCreate(currentDir, 'file')} style={iconBtn}><FilePlus size={14} /></button>
           <button type="button" aria-label="Nueva carpeta" title="Nueva carpeta" onClick={() => ctx.startCreate(currentDir, 'dir')} style={iconBtn}><FolderPlus size={14} /></button>
-          <button type="button" aria-label="Actualizar árbol" title="Actualizar" onClick={refresh} style={iconBtn}><RefreshCw size={13} /></button>
+          <button type="button" aria-label="Actualizar árbol" title="Actualizar" onClick={() => refresh(false)} style={iconBtn}><RefreshCw size={13} /></button>
         </span>
       </div>
       {uploading && <div role="status" style={{ padding: '2px 10px 6px', fontSize: 12, color: 'var(--muted)' }}>Subiendo {uploading.done}/{uploading.total}…</div>}
@@ -567,6 +671,10 @@ export default function FileTree({ selectedPath = null, onOpenFile, workspaceNam
         role="tree"
         ref={treeRef}
         style={{ flex: 1, overflowY: 'auto', outline: dragDir === '' ? '2px dashed rgba(110,160,255,.7)' : 'none', outlineOffset: -2 }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openContextMenu(e, null);
+        }}
         onDragOver={(e) => { if (accepts(e)) { e.preventDefault(); e.dataTransfer.dropEffect = isInternal(e) ? 'move' : 'copy'; if (dragDir !== '') setDragDir(''); } }}
         onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragDir(null); }}
         onDrop={(e) => { if (accepts(e)) { e.preventDefault(); ctx.drop(e, ''); } }}
@@ -578,10 +686,163 @@ export default function FileTree({ selectedPath = null, onOpenFile, workspaceNam
         {root.error && <div style={{ ...ROW, color: 'var(--bad, #e5484d)' }}>{root.error}</div>}
         {!root.loading && !root.error && root.entries.length === 0 && !creatingAtRoot && <div style={{ ...ROW, color: 'var(--muted)' }}>El workspace está vacío</div>}
         {root.entries.map((e) => (
-          <Node key={e.rel_path} entry={e} depth={0} selectedPath={selectedPath} onOpenFile={onOpenFile} reloadKey={reloadKey} ctx={ctx} />
+          <Node key={e.rel_path} entry={e} depth={0} selectedPath={selectedPath} onOpenFile={onOpenFile} reloadState={reloadState} ctx={ctx} />
         ))}
         {root.truncated && <div style={{ ...ROW, color: 'var(--muted)' }}>… hay más entradas (lista truncada)</div>}
       </div>
+
+      {contextMenu && (
+        <div
+          role="menu"
+          aria-label="Acciones del explorador"
+          style={{ ...CTX_MENU, left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {contextMenu.entry === null ? (
+            <>
+              {onOpenTerminalHere && (
+                <>
+                  <ContextMenuItem
+                    icon={Terminal}
+                    label="Abrir terminal aquí"
+                    onClick={() => {
+                      setContextMenu(null);
+                      onOpenTerminalHere('');
+                    }}
+                  />
+                  <div style={{ height: 1, background: 'var(--line)', margin: '2px 6px' }} />
+                </>
+              )}
+              <ContextMenuItem
+                icon={FilePlus}
+                label="Nuevo archivo"
+                onClick={() => {
+                  setContextMenu(null);
+                  ctx.startCreate('', 'file');
+                }}
+              />
+              <ContextMenuItem
+                icon={FolderPlus}
+                label="Nueva carpeta"
+                onClick={() => {
+                  setContextMenu(null);
+                  ctx.startCreate('', 'dir');
+                }}
+              />
+              <ContextMenuItem
+                icon={RefreshCw}
+                label="Actualizar árbol"
+                onClick={() => {
+                  setContextMenu(null);
+                  refresh(false);
+                }}
+              />
+            </>
+          ) : contextMenu.entry.type === 'dir' ? (
+            <>
+              {onOpenTerminalHere && (
+                <>
+                  <ContextMenuItem
+                    icon={Terminal}
+                    label="Abrir terminal aquí"
+                    onClick={() => {
+                      const dir = contextMenu.entry.rel_path;
+                      setContextMenu(null);
+                      onOpenTerminalHere(dir);
+                    }}
+                  />
+                  <div style={{ height: 1, background: 'var(--line)', margin: '2px 6px' }} />
+                </>
+              )}
+              <ContextMenuItem
+                icon={FilePlus}
+                label="Nuevo archivo"
+                onClick={() => {
+                  const dir = contextMenu.entry.rel_path;
+                  setContextMenu(null);
+                  ctx.startCreate(dir, 'file');
+                }}
+              />
+              <ContextMenuItem
+                icon={FolderPlus}
+                label="Nueva carpeta"
+                onClick={() => {
+                  const dir = contextMenu.entry.rel_path;
+                  setContextMenu(null);
+                  ctx.startCreate(dir, 'dir');
+                }}
+              />
+              <div style={{ height: 1, background: 'var(--line)', margin: '2px 6px' }} />
+              <ContextMenuItem
+                icon={Pencil}
+                label="Renombrar"
+                shortcut="F2"
+                onClick={() => {
+                  const target = contextMenu.entry;
+                  setContextMenu(null);
+                  ctx.startRename(target);
+                }}
+              />
+              <ContextMenuItem
+                icon={Trash2}
+                label="Eliminar"
+                shortcut="Supr"
+                danger
+                onClick={() => {
+                  const target = contextMenu.entry;
+                  setContextMenu(null);
+                  ctx.remove(target);
+                }}
+              />
+            </>
+          ) : (
+            <>
+              <ContextMenuItem
+                icon={File}
+                label="Abrir archivo"
+                onClick={() => {
+                  const rel = contextMenu.entry.rel_path;
+                  setContextMenu(null);
+                  onOpenFile?.(rel);
+                }}
+              />
+              {onOpenTerminalHere && (
+                <ContextMenuItem
+                  icon={Terminal}
+                  label="Abrir terminal aquí"
+                  onClick={() => {
+                    const dir = parentOf(contextMenu.entry.rel_path);
+                    setContextMenu(null);
+                    onOpenTerminalHere(dir);
+                  }}
+                />
+              )}
+              <div style={{ height: 1, background: 'var(--line)', margin: '2px 6px' }} />
+              <ContextMenuItem
+                icon={Pencil}
+                label="Renombrar"
+                shortcut="F2"
+                onClick={() => {
+                  const target = contextMenu.entry;
+                  setContextMenu(null);
+                  ctx.startRename(target);
+                }}
+              />
+              <ContextMenuItem
+                icon={Trash2}
+                label="Eliminar"
+                shortcut="Supr"
+                danger
+                onClick={() => {
+                  const target = contextMenu.entry;
+                  setContextMenu(null);
+                  ctx.remove(target);
+                }}
+              />
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

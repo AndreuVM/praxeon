@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MAX_OPEN, MAX_WORKSPACES, STORAGE_KEY, ancestors, createExplorerStore, emptyState, isInside, isRelPath, moveRel, removed, renamed, reveal, sanitize, setOpen,
+  DEFAULT_TERMINAL_PANEL_WIDTH, MAX_OPEN, MAX_TERMINAL_PANEL_WIDTH, MAX_WORKSPACES, MIN_TERMINAL_PANEL_WIDTH, STORAGE_KEY,
+  ancestors, createExplorerStore, emptyState, emptyTerminalLayout, isInside, isRelPath, moveRel, removed, renamed, reveal, sanitize, sanitizeTerminalLayout, setOpen,
 } from './explorerState.js';
 
 const memoryStorage = (initial = {}) => {
@@ -148,8 +149,35 @@ describe('createExplorerStore', () => {
     }
   });
   it('un estado manipulado en el almacenamiento se normaliza al leer', () => {
-    const raw = JSON.stringify({ order: ['/w'], states: { '/w': { open: ['../etc', 'ok'], currentDir: 'C:/x', selected: '/abs', scroll: -3 } } });
-    expect(createExplorerStore(memoryStorage({ [STORAGE_KEY]: raw })).load('/w')).toEqual({ open: ['ok'], currentDir: '', selected: null, scroll: 0, viewer: { tabs: [], active: null } });
+    const raw = JSON.stringify({ order: ['/w'], states: { '/w': { open: ['../etc', 'ok'], currentDir: 'C:/x', selected: '/abs', scroll: -3, terminal: { placement: 'evil', panelOpen: 'yes', panelWidth: 99999, viewerFocus: 'x', output: 'SECRETO' } } } });
+    expect(createExplorerStore(memoryStorage({ [STORAGE_KEY]: raw })).load('/w')).toEqual({
+      open: ['ok'],
+      currentDir: '',
+      selected: null,
+      scroll: 0,
+      viewer: { tabs: [], active: null },
+      terminal: { placement: 'panel', panelOpen: false, panelWidth: MAX_TERMINAL_PANEL_WIDTH, viewerFocus: 'file' },
+    });
+  });
+  it('recuerda por workspace el sitio y el ancho del panel de terminal sin guardar contenido', () => {
+    const storage = memoryStorage();
+    const store = createExplorerStore(storage);
+    store.save('/w/a', (s) => ({ ...s, terminal: { placement: 'tab', panelOpen: false, panelWidth: 520, viewerFocus: 'terminal', secret: 'NO' } }));
+    store.save('/w/b', (s) => ({ ...s, terminal: { placement: 'panel', panelOpen: true, panelWidth: 100, viewerFocus: 'file' } }));
+
+    expect(store.load('/w/a').terminal).toEqual({ placement: 'tab', panelOpen: false, panelWidth: 520, viewerFocus: 'terminal' });
+    expect(store.load('/w/b').terminal).toEqual({ placement: 'panel', panelOpen: true, panelWidth: MIN_TERMINAL_PANEL_WIDTH, viewerFocus: 'file' });
+    expect(store.load('/w/c').terminal).toEqual(emptyTerminalLayout());
+    expect(storage.data[STORAGE_KEY]).not.toContain('NO');
+  });
+  it('sanitizeTerminalLayout devuelve valores seguros ante entradas inválidas', () => {
+    expect(sanitizeTerminalLayout(null)).toEqual(emptyTerminalLayout());
+    expect(sanitizeTerminalLayout({ placement: 'tab', panelOpen: true, panelWidth: NaN })).toEqual({
+      placement: 'tab',
+      panelOpen: true,
+      panelWidth: DEFAULT_TERMINAL_PANEL_WIDTH,
+      viewerFocus: 'file',
+    });
   });
   it('si el almacenamiento falla al escribir o no existe, no lanza', () => {
     const throwing = { getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); } };

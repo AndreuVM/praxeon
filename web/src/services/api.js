@@ -10,15 +10,22 @@ const REMOTE_OPERATOR_TOKEN_KEY = 'praxeon_remote_operator_token';
 
 /**
  * Consume el token de sesión entregado por la app de escritorio en el fragmento (#token=...).
- * Se guarda solo en memoria y se borra de la URL (no se persiste en localStorage).
+ * Se guarda en memoria y en `sessionStorage` (nunca en `localStorage`) para que recargar la ventana
+ * (F5 / Ctrl+R) mantenga la sesión local sin volver a pedir la clave, y se borra de la URL.
  */
 function consumeTokenFromHash() {
   if (typeof window === 'undefined' || !window.location) return null;
   try {
     const match = /[#&]token=([^&]+)/.exec(window.location.hash || '');
     if (!match) return null;
+    const token = decodeURIComponent(match[1]);
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    return decodeURIComponent(match[1]);
+    try {
+      window.sessionStorage?.setItem(API_KEY_STORAGE_KEY, token);
+    } catch {
+      /* almacenamiento restringido: se conserva en memoria */
+    }
+    return token;
   } catch {
     return null;
   }
