@@ -109,3 +109,42 @@ def test_window_storage_is_persistent_not_private():
 
     src = inspect.getsource(app.run_window)
     assert "private_mode=False" in src and "storage_path=" in src
+
+
+def test_open_external_url_allows_only_safe_http_and_https():
+    from praxeon.desktop.app import open_external_url
+
+    opened: list[tuple[str, int]] = []
+
+    def fake_open(url: str, new: int = 0) -> bool:
+        opened.append((url, new))
+        return True
+
+    assert open_external_url("https://example.com/docs?q=1", opener=fake_open) is True
+    assert open_external_url("http://127.0.0.1:5173/test", opener=fake_open) is True
+    assert opened == [
+        ("https://example.com/docs?q=1", 2),
+        ("http://127.0.0.1:5173/test", 2),
+    ]
+
+    for unsafe in (
+        "",
+        "javascript:alert(1)",
+        "file:///C:/Windows/System32/cmd.exe",
+        "data:text/html,<script>alert(1)</script>",
+        "mailto:user@example.com",
+        "https://example.com/\nnewline",
+        "https://example.com/" + ("a" * 2100),
+        "https:///no-host",
+    ):
+        assert open_external_url(unsafe, opener=fake_open) is False
+    assert len(opened) == 2
+
+
+def test_desktop_api_exposes_open_external():
+    import inspect
+
+    from praxeon.desktop import app
+
+    src = inspect.getsource(app.run_window)
+    assert "def open_external(" in src and "open_external_url(" in src

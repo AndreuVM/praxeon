@@ -20,12 +20,31 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import uvicorn
 
 APP_TITLE = "PRAXEON"
 LOOPBACK = "127.0.0.1"
+MAX_EXTERNAL_URL_LENGTH = 2048
+
+
+def open_external_url(url: str, *, opener: object | None = None) -> bool:
+    """Abre un enlace http(s) seguro en el navegador del sistema sin navegar la ventana de escritorio."""
+    import webbrowser
+
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > MAX_EXTERNAL_URL_LENGTH:
+        return False
+    if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    open_fn = opener if callable(opener) else webbrowser.open
+    return bool(open_fn(parsed.geturl(), new=2))
 
 
 @dataclass
@@ -228,6 +247,10 @@ def run_window(local: LocalServer, debug: bool = False, notifications: bool = Tr
             start_dir = start if start and os.path.isdir(start) else ""
             result = window.create_file_dialog(dialog_type, directory=start_dir)
             return str(result[0]) if result else None
+
+        def open_external(self, url: str) -> bool:
+            """Abre un enlace http(s) en el navegador del sistema sin navegar la ventana nativa."""
+            return open_external_url(url)
 
     _claim_taskbar_identity()
     window = webview.create_window(
