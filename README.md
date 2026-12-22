@@ -46,7 +46,7 @@ python scripts/run_benchmarks.py
 ### 🖥️ Aplicación de escritorio
 
 ```bash
-pip install -e ".[desktop]"     # añade pywebview (usa WebView2 en Windows)
+pip install -e ".[desktop]"     # añade pywebview (WebView2 en Windows) y soporte PTY de la terminal integrada
 praxeon app                     # o doble clic en praxeon-app.bat
 ```
 
@@ -57,6 +57,14 @@ chat de cada sesión) se guardan en la caché local de PRAXEON (`.praxeon_cache/
 tienes pywebview, `praxeon app --browser` abre el navegador por defecto con el mismo mecanismo. La interfaz compilada se genera
 con `cd web && npm ci && npm run build`. El modo servidor (`praxeon-web`) sigue disponible para despliegues remotos, con
 autenticación completa.
+
+#### Terminal integrada en la vista Archivos (solo escritorio local)
+
+En la vista **Archivos** dispones de una terminal interactiva real (**ConPTY** en Windows mediante el extra `praxeon[terminal]`, incluido en `praxeon[desktop]`; `pty` estándar en Linux/macOS) para ejecutar comandos, pruebas o servidores de desarrollo sin salir de PRAXEON:
+
+- **Dónde vive y accesos rápidos:** pulsa **«Nueva terminal»** (con selector de shell detectada: PowerShell 7, Windows PowerShell, CMD, Git Bash, WSL, bash/zsh…, recordando tu shell por defecto), usa **«Abrir terminal aquí»** en el menú contextual de cualquier carpeta del explorador, pulsa **`Ctrl+\``** para mostrar u ocultar el panel lateral derecho redimensionable, o abre la paleta de comandos (`Ctrl+K` → *Terminal*). Un botón mueve las terminales entre el **panel lateral derecho** y **pestañas del visor** (junto a los archivos, sin mezclar el estado de guardado), recordando el sitio y el ancho por workspace.
+- **Persistencia y sincronización:** cambiar de vista, cambiar de workspace o recargar (`F5`) no mata los procesos en marcha (al volver se reengancha con los últimos 256 KB de salida en memoria); al volver el foco desde la terminal, el árbol de archivos se refresca y el visor recarga las pestañas sin cambios (nunca pisa tus ediciones sin guardar). Cerrar la pestaña o la app termina todo el árbol de procesos sin dejar huérfanos.
+- **Modelo de seguridad (del operador, no del agente):** la terminal equivale a tu terminal local del sistema —no pasa por `PolicyEngine`— y **ningún agente** puede leerla ni escribir en ella. Solo funciona desde el escritorio local (bloqueada en la PWA móvil y tras proxies/relay con `403`/`1008`), hereda tu entorno **sin** variables `PRAXEON_*`/`JEV_*`, claves del `.env` ni claves de proveedores, y jamás escribe su salida en disco ni en `sessionStorage`. Puedes desactivarla con `PRAXEON_TERMINAL=0` (recomendado si usas `PRAXEON_ALLOW_INSECURE_DEV=1` o reenvías el puerto local por SSH) y ajustar el máximo simultáneo con `PRAXEON_TERMINAL_MAX` (por defecto `6`).
 
 ### 📱 Acceso móvil (PWA)
 
@@ -299,6 +307,7 @@ praxeon/
 │   │   ├── nonce_store.py        # NonceStore con poda por TTL y defensa anti-replay duradera
 │   │   ├── checkpoints.py        # CheckpointManager y rollback con invalidación de descendientes
 │   │   ├── sandbox.py            # LocalProcessSandbox (env scrubbing, realpath jail) y ContainerSandbox
+│   │   ├── terminal/             # Terminal integrada del operador (ConPTY/pty, detección de shells, entorno sin secretos, auditoría)
 │   │   ├── executor.py           # SecureExecutor con HMAC capability verification y no-replay
 │   │   └── navigator.py          # Navigator (orquestador del pipeline completo)
 │   ├── agents/                   # AgentRegistry, definiciones versionadas, plantillas y gobernanza de agentes
