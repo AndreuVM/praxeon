@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from praxeon.runtime.nonce_store import NonceStore
     from praxeon.runtime.session_runtime import SessionRuntime
     from praxeon.runtime.state_store import SqliteStateStore
+    from praxeon.runtime.terminal import TerminalManager
     from praxeon.server.coordinators import (
         CheckpointCoordinator,
         DiagnosticsCoordinator,
@@ -96,6 +97,7 @@ class RuntimeHost:
     workflow_editor_service: WorkflowEditorService
     adaptive_runtime: AdaptiveAgentRuntime
     cli_pool: CliSessionPool
+    terminal_manager: TerminalManager               # terminal integrada del operador (RQ-013); ningún agente la usa
     approval_rules: ApprovalRuleStore
     model_catalog: ModelCatalogService
     praxis_store: PraxisStore

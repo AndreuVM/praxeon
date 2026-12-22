@@ -47,6 +47,7 @@ from praxeon.runtime.file_coordination import FileCoordinator
 from praxeon.runtime.keys import production_keys_problem, receipt_key
 from praxeon.runtime.nonce_store import NonceStore, SqliteNonceStore
 from praxeon.runtime.state_store import SqliteStateStore
+from praxeon.runtime.terminal import TerminalAuditLog, TerminalManager
 from praxeon.server.services import (
     AgentService,
     AuthService,
@@ -104,6 +105,7 @@ class RuntimeComponents:
     workflow_editor_service: WorkflowEditorService
     adaptive_runtime: AdaptiveAgentRuntime
     cli_pool: CliSessionPool
+    terminal_manager: TerminalManager
     approval_rules: ApprovalRuleStore
     model_catalog: ModelCatalogService
     praxis_store: PraxisStore
@@ -176,6 +178,7 @@ def build_components(
     adaptive_runtime: AdaptiveAgentRuntime | None = None,
     provider: BaseReasoningProvider | None = None,
     cli_pool: CliSessionPool | None = None,
+    terminal_manager: TerminalManager | None = None,
     approval_rules: ApprovalRuleStore | None = None,
     model_catalog: ModelCatalogService | None = None,
     praxis_store: PraxisStore | None = None,
@@ -255,6 +258,11 @@ def build_components(
         workflow_editor_service=editor,
         adaptive_runtime=adaptive,
         cli_pool=cli_pool if cli_pool is not None else CliSessionPool(reaper_interval_seconds=60.0),
+        # Terminal integrada del operador (RQ-013): crearla no arranca nada; el pseudoterminal y las shells, al abrir la primera
+        terminal_manager=(
+            terminal_manager if terminal_manager is not None
+            else TerminalManager(audit=TerminalAuditLog(db("terminal_audit.jsonl")))
+        ),
         approval_rules=approval_rules if approval_rules is not None else ApprovalRuleStore(db_path=db("approval_rules.db")),
         model_catalog=model_catalog if model_catalog is not None else ModelCatalogService(cache_path=db("model_catalog_cache.json")),
         praxis_store=px_store,

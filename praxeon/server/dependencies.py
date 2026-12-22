@@ -157,6 +157,7 @@ class RuntimeApplicationService(DecisionPipelineMixin, MissionRuntimeMixin):
         self.workflow_editor_service = c.workflow_editor_service
         self.adaptive_runtime = c.adaptive_runtime
         self.cli_pool = c.cli_pool
+        self.terminal_manager = c.terminal_manager
         self.approval_rules = c.approval_rules
         self.model_catalog = c.model_catalog
         self.praxis_store = c.praxis_store

@@ -73,8 +73,10 @@ jobs:
           enable-cache: true
 
       # --locked: los tests corren con las versiones de uv.lock, las mismas que en local (auditoría A-07)
+      # --extra terminal: pywinpty (ConPTY) en windows-latest, para las pruebas de humo reales de la terminal integrada (RQ-013);
+      # en Linux no instala nada porque allí se usa el módulo `pty` de la biblioteca estándar
       - name: Install dependencies (uv.lock)
-        run: uv sync --locked --extra dev --extra decision-typesafe --python ${{ matrix.python-version }}
+        run: uv sync --locked --extra dev --extra decision-typesafe --extra terminal --python ${{ matrix.python-version }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

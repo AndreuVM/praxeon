@@ -1,6 +1,7 @@
 """Punto de entrada y configuración de la aplicación FastAPI de PRAXEON 1.0 (praxeon/server/app.py)."""
 
 import argparse
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import logging
@@ -118,6 +119,10 @@ def create_app(
             pool = getattr(svc, "cli_pool", None)
             if pool is not None:
                 pool.close_all()
+            terminals = getattr(svc, "terminal_manager", None)
+            if terminals is not None:
+                # Las shells de la terminal integrada no sobreviven al servidor (RQ-013): se cierran con todo su árbol de procesos
+                await asyncio.to_thread(terminals.close_all, "server_shutdown")
 
     app = FastAPI(
         title="PRAXEON Web Server",

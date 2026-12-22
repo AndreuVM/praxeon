@@ -41,8 +41,14 @@ dev = [
 # El servidor ya va en las dependencias obligatorias; el extra se conserva vacío para que `praxeon[server]` siga
 # instalándose sin aviso.
 server = []
+# Terminal integrada del operador (RQ-013): en Windows usa ConPTY a través de pywinpty; en Linux y macOS usa el módulo `pty`
+# de la biblioteca estándar, así que el extra no instala nada allí. Sin pseudoterminal real la terminal se desactiva y explica cómo.
+terminal = [
+    "pywinpty>=2.0.13; sys_platform == 'win32'",
+]
 desktop = [
     "pywebview>=5.0",
+    "pywinpty>=2.0.13; sys_platform == 'win32'",
 ]
 # Imágenes adjuntas al chat (FE-006): validar, reducir y quitar EXIF/GPS antes de enviarlas al modelo. Sin él las imágenes se desactivan.
 vision = [

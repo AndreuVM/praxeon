@@ -93,20 +93,30 @@ def process_group_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def kill_pid_tree(pid: int) -> None:
+    """Termina el proceso `pid` y todos sus descendientes, sin necesitar un `Popen` (p. ej. el hijo de un pseudoterminal).
+
+    En Windows usa `taskkill /T`; en POSIX mata el grupo de procesos de `pid` (que debe ser su líder, como lo deja
+    `process_group_kwargs()`). Nunca lanza: un proceso que ya no existe no es un error.
+    """
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+            )
+        else:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Termina el proceso y todos sus descendientes (un `shell=True` deja vivos a los nietos si solo se mata al hijo)."""
     if proc.poll() is not None:
         return
     try:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
-            )
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        kill_pid_tree(proc.pid)
     finally:
         if proc.poll() is None:
             try:

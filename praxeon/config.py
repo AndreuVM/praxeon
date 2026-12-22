@@ -12,7 +12,7 @@ import warnings
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from praxeon.env import env_setting
+from praxeon.env import env_setting, load_dotenv_tracked
 
 
 class ProviderConfig(BaseModel):
@@ -323,8 +323,9 @@ class PraxeonConfig(BaseModel):
         """
         if load_env_file and os.getenv("PRAXEON_NO_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
             try:
-                from dotenv import load_dotenv
-                load_dotenv()
+                # Igual que `load_dotenv()`, pero anota los NOMBRES que declara el `.env`: la terminal integrada los retira
+                # del entorno de las shells del usuario (RQ-013, D4)
+                load_dotenv_tracked()
             except ImportError:
                 pass
 
